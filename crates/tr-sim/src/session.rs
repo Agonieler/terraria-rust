@@ -7,7 +7,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use tr_core::{IVec2, ItemId, ProjId, Rect, TileId, Vec2, WallId};
+use tr_core::{DustId, IVec2, ItemId, ProjId, Rect, TileId, Vec2, WallId};
 
 use crate::bosses::{BossEncounter, BossKind, BossPhase, BossProjectileSpawn};
 use crate::catalog::{GameCatalog, ItemDef, ProjDef, TileDef, UseStyle};
@@ -20,6 +20,10 @@ use crate::fishing::{
 };
 use crate::framing;
 use crate::inventory::{ItemStack, PlayerInventory};
+use crate::item_behaviors::{
+    BossSummon, ConsumableContext, ConsumableOutcome, PermanentUpgrades, PlayerEquipStats,
+    evaluate_equipment, use_consumable_item,
+};
 use crate::lighting::{
     DefaultLightEmitter, LAVA_LIGHT, LightConfig, LightEmitter, LightGrid, RgbLight, SHIMMER_LIGHT,
     TORCH_LIGHT,
@@ -33,21 +37,28 @@ use crate::loot::{
 use crate::mounts_pets::{
     ActiveMount, FlightState, GrappleState, HookKind, MountId, MountKind, PetSlotState, WingSpec,
 };
-use crate::npc::{Npc, NpcPool, TargetInfo, vanilla_template};
+use crate::npc::{Npc, NpcAiStyle, NpcPool, TargetInfo, vanilla_template};
+use crate::particles::{CombatTextKind, CombatTextPool, DustPool, GorePool, ParticleRng};
 use crate::physics::{
     DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, TileCollider, TileCollisionKind,
     step_body,
 };
 use crate::player::{MAX_WORLD_ITEMS, WorldItemPool};
+use crate::player_anim::{AnimUseStyle, PlayerAnimInput, PlayerAnimState};
 use crate::projectile::{
     ProjAiStyle, Projectile, ProjectileHitEvent, ProjectileHitKind, ProjectilePool,
 };
 use crate::recipes::{CraftingEnvironment, ItemSource, RecipeRegistry, VanillaRecipeBook};
 use crate::shimmer::{ShimmerOutcome, ShimmerTable, resolve_item_shimmer};
+use crate::spawner::{
+    BIOME_WINDOW_HALF_HEIGHT, BIOME_WINDOW_HALF_WIDTH, BiomeCounts, BiomeFlags, SpawnConditions,
+    SpawnEvent, SpawnModifiers, SpawnTime, SpawnerRng, compute_spawn_budget, find_spawn_tile,
+    scan_biomes, select_spawn_npc,
+};
 use crate::tiles::{LiquidKind, TILE_SIZE_F32, TileCell, WorldTiles};
 use crate::town::{DefaultHousingClassifier, HousingError, HousingReport, validate_housing};
 use crate::wiring::{WireColor, WireEvent, WiringEngine};
-use crate::worldgen::GeneratedWorld;
+use crate::worldgen::{GeneratedWorld, WorldRng};
 
 /// Alias for the boss encounter identifier used by [`GameSession::spawn_boss`].
 pub type BossId = BossKind;
@@ -77,8 +88,8 @@ const ITEM_COPPER_SHORTSWORD: u16 = 3507;
 const ITEM_COPPER_AXE: u16 = 3508;
 const ITEM_COPPER_PICKAXE: u16 = 3509;
 
-const STARTER_LIFE: i32 = 100;
-const STARTER_MANA: i32 = 20;
+const STARTER_LIFE: i32 = PermanentUpgrades::BASE_MAX_LIFE;
+const STARTER_MANA: i32 = PermanentUpgrades::BASE_MAX_MANA;
 const STARTER_TORCHES: u16 = 20;
 const WORLD_ITEM_SIZE: f32 = 12.0;
 
@@ -199,6 +210,26 @@ pub struct GameSession {
     pub underworld_y: i32,
     /// Local player state.
     pub player: SessionPlayer,
+    /// Functional armor, accessories and permanent bonuses used by movement and combat.
+    pub equip_stats: PlayerEquipStats,
+    /// Permanent character upgrades retained across respawns.
+    pub upgrades: PermanentUpgrades,
+    /// Pose after the latest tick of player physics.
+    pub player_anim: PlayerAnimState,
+    /// Latest biome scan around the local player.
+    pub current_biome: BiomeCounts,
+    /// Natural spawn attempts are opt-in for scripted sessions.
+    pub auto_spawn_enabled: bool,
+    /// Random stream dedicated to spawn locations and NPC selection.
+    pub spawner_rng: SpawnerRng,
+    /// Tile debris and hit particles.
+    pub dust: DustPool,
+    /// Fragments from defeated NPCs.
+    pub gore: GorePool,
+    /// Floating damage and recovery numbers.
+    pub combat_text: CombatTextPool,
+    /// Particle draws never advance gameplay random streams.
+    pub particle_rng: ParticleRng,
     /// Active NPC pool.
     pub npcs: NpcPool,
     /// Active projectile pool.
@@ -244,7 +275,14 @@ pub struct GameSession {
     /// World difficulty mode.
     pub difficulty: DifficultyMode,
     rng_seed: u64,
+    combat_rng: WorldRng,
+    spawn_elapsed: u16,
+    extra_jumps_used: u8,
+    player_immune_ticks: u16,
     item_use_cooldown: u16,
+    item_use_duration: u16,
+    item_use_style: AnimUseStyle,
+    item_aim_angle: f32,
     boss_loot_dropped: bool,
 }
 
@@ -266,15 +304,14 @@ impl GameSession {
     /// Build a session from a generated world, using its spawn point, layers,
     /// starter kit, starter recipes, and initial lighting window.
     pub fn from_generated(generated: GeneratedWorld) -> Self {
-        let mut session = Self::from_tiles(
+        let mut session = Self::from_seeded_tiles(
             generated.tiles,
             generated.spawn,
             generated.surface_y,
             generated.rock_y,
             generated.underworld_y,
+            generated.seed,
         );
-        session.rng_seed = generated.seed;
-        session.loot_rng = LootRng::new(generated.seed);
         session.fishing = FishingSession::new(
             FishingConditions::default(),
             generated.seed ^ 0x0046_4953_4849_4E47,
@@ -290,6 +327,17 @@ impl GameSession {
         rock_y: i32,
         underworld_y: i32,
     ) -> Self {
+        Self::from_seeded_tiles(world, spawn, surface_y, rock_y, underworld_y, 0)
+    }
+
+    fn from_seeded_tiles(
+        world: WorldTiles,
+        spawn: IVec2,
+        surface_y: i32,
+        rock_y: i32,
+        underworld_y: i32,
+        seed: u64,
+    ) -> Self {
         let body = initial_body(&world, spawn);
         let player = SessionPlayer {
             body,
@@ -302,6 +350,16 @@ impl GameSession {
         };
         let mut session = Self {
             tick: 0,
+            current_biome: scan_biomes(&world, player_tile(&player)),
+            auto_spawn_enabled: false,
+            spawner_rng: SpawnerRng::new(seed ^ 0x0053_5041_574e),
+            equip_stats: PlayerEquipStats::default(),
+            upgrades: PermanentUpgrades::default(),
+            player_anim: PlayerAnimState::new(),
+            dust: DustPool::new(),
+            gore: GorePool::new(),
+            combat_text: CombatTextPool::new(),
+            particle_rng: ParticleRng::new(seed ^ 0x4455_5354),
             world,
             surface_y,
             rock_y,
@@ -321,7 +379,7 @@ impl GameSession {
             shimmer: ShimmerTable::vanilla_defaults(),
             active_boss: None,
             loot_db: LootDatabase::vanilla_1_4_6(),
-            loot_rng: LootRng::new(0),
+            loot_rng: LootRng::new(seed),
             fishing: FishingSession::new(FishingConditions::default(), 0),
             angler_quests: AnglerQuestState::new(),
             active_mount: None,
@@ -329,12 +387,203 @@ impl GameSession {
             flight: FlightState::default(),
             pets: PetSlotState::new(),
             difficulty: DifficultyMode::Classic,
-            rng_seed: 0,
+            rng_seed: seed,
+            combat_rng: WorldRng::new(seed ^ 0x434f_4d42_4154),
+            spawn_elapsed: 0,
+            extra_jumps_used: 0,
+            player_immune_ticks: 0,
             item_use_cooldown: 0,
+            item_use_duration: 0,
+            item_use_style: AnimUseStyle::None,
+            item_aim_angle: 0.0,
             boss_loot_dropped: false,
         };
         session.recompute_light();
         session
+    }
+
+    /// Rescan immediately, for example after a teleport or a large world edit.
+    pub fn refresh_biome(&mut self) -> BiomeCounts {
+        self.current_biome = scan_biomes(&self.world, player_tile(&self.player));
+        self.current_biome
+    }
+
+    /// Enable natural spawning or cancel pending attempts without removing existing NPCs.
+    pub fn set_auto_spawn(&mut self, enabled: bool) {
+        if self.auto_spawn_enabled != enabled {
+            self.auto_spawn_enabled = enabled;
+            self.spawn_elapsed = 0;
+            if enabled {
+                self.refresh_biome();
+            }
+        }
+    }
+
+    fn step_spawner(&mut self) {
+        if !self.auto_spawn_enabled || !self.player.alive {
+            return;
+        }
+        let center = player_center(&self.player);
+        let mut nearby = 0;
+        let mut modifiers = SpawnModifiers {
+            night: !self.events.day_time,
+            blood_moon: self.events.blood_moon,
+            eclipse: self.events.solar_eclipse,
+            invasion: self.events.invasion.is_active(),
+            ..SpawnModifiers::default()
+        };
+        for npc in self.npcs.slots.iter().filter(|npc| npc.active) {
+            let delta = npc.center() - center;
+            if delta.x.abs() > BIOME_WINDOW_HALF_WIDTH as f32 * TILE_SIZE_F32
+                || delta.y.abs() > BIOME_WINDOW_HALF_HEIGHT as f32 * TILE_SIZE_F32
+            {
+                continue;
+            }
+            if npc.ai_style == NpcAiStyle::TownNpc {
+                modifiers.town_npcs += 1;
+            } else {
+                nearby += 1;
+            }
+        }
+        let budget = compute_spawn_budget(self.current_biome.depth, &modifiers);
+        self.spawn_elapsed += 1;
+        if f32::from(self.spawn_elapsed) < budget.spawn_interval_ticks {
+            return;
+        }
+        self.spawn_elapsed = 0;
+        if nearby >= budget.max_spawns {
+            return;
+        }
+        // Draw the location first. A failed search never rolls an NPC type.
+        let Some(tile) = find_spawn_tile(
+            &self.world,
+            player_tile(&self.player),
+            &mut self.spawner_rng,
+        ) else {
+            return;
+        };
+        let conditions = SpawnConditions {
+            time: if modifiers.night {
+                SpawnTime::Night
+            } else {
+                SpawnTime::Day
+            },
+            hardmode: self.events.progression.is_hardmode(),
+            event: if modifiers.blood_moon {
+                SpawnEvent::BloodMoon
+            } else if modifiers.eclipse {
+                SpawnEvent::Eclipse
+            } else if modifiers.invasion {
+                SpawnEvent::Invasion
+            } else {
+                SpawnEvent::None
+            },
+            critters_only: budget.critter_only,
+            ..SpawnConditions::from_biome_counts(&self.current_biome)
+        };
+        let Some(candidate) = select_spawn_npc(&conditions, &mut self.spawner_rng) else {
+            return;
+        };
+        let mut template = vanilla_template(candidate.npc_id);
+        if candidate.is_critter {
+            template.friendly = true;
+            template.damage = 0;
+        }
+        // The finder returns the bottom-left air cell of a two-tile-wide pocket.
+        let position = Vec2::new(
+            (tile.x + 1) as f32 * TILE_SIZE_F32 - template.width * 0.5,
+            (tile.y + 1) as f32 * TILE_SIZE_F32 - template.height,
+        );
+        self.npcs.spawn(Npc::new(template, position));
+    }
+
+    /// Rebuild bonuses from functional slots only. Repeating this never refills
+    /// life, mana or spent midair jumps.
+    pub fn recompute_equipment(&mut self) {
+        let stats = self.evaluated_equipment();
+        // A SessionPlayer imported from a save already has its own maxima.
+        // Apply only the change in bonuses so those values survive each tick.
+        let vitals = &mut self.player.vitals;
+        vitals.max_life += stats.max_life_bonus - self.equip_stats.max_life_bonus;
+        vitals.max_mana += stats.max_mana_bonus - self.equip_stats.max_mana_bonus;
+        vitals.life = vitals.life.min(vitals.max_life);
+        vitals.mana = vitals.mana.min(vitals.max_mana);
+        self.equip_stats = stats;
+    }
+
+    fn evaluated_equipment(&self) -> PlayerEquipStats {
+        let inventory = &self.player.inventory;
+        let equipped = |slot: Option<ItemStack>| {
+            slot.filter(|stack| !stack.is_empty())
+                .map(|stack| stack.item_id)
+        };
+        let mut stats = evaluate_equipment(
+            inventory.armor.map(equipped),
+            &inventory.accessories.map(equipped),
+        );
+        stats.apply_upgrades(&self.upgrades);
+        stats
+    }
+
+    /// Apply a supported consumable from the inventory. Missing items return
+    /// `NotConsumable`; dead players and overlapping summons return `NotReady`.
+    pub fn use_consumable(&mut self, item_id: ItemId) -> ConsumableOutcome {
+        if !self.player.alive {
+            return ConsumableOutcome::NotReady;
+        }
+        if self.player.inventory.count_item(item_id) == 0 {
+            return ConsumableOutcome::NotConsumable;
+        }
+        self.recompute_equipment();
+        let biome = self.refresh_biome();
+        let context = ConsumableContext {
+            is_day: self.events.day_time,
+            in_corruption: biome.has(BiomeFlags::CORRUPTION),
+            in_crimson: biome.has(BiomeFlags::CRIMSON),
+            in_jungle: biome.has(BiomeFlags::JUNGLE),
+            in_temple: biome.has(BiomeFlags::LIHZAHRD),
+            hardmode: self.events.progression.is_hardmode(),
+            has_philosopher_stone: self.equip_stats.has_philosophers_stone,
+        };
+        let before = self.player.vitals;
+        let upgrades = self.upgrades;
+        let outcome = use_consumable_item(
+            item_id,
+            &mut self.player.vitals,
+            &mut self.player.buffs,
+            &mut self.upgrades,
+            &context,
+        );
+        if outcome.is_failure() {
+            return outcome;
+        }
+        if let ConsumableOutcome::Summoned(summon) = outcome
+            && !self.spawn_boss(summoned_boss(summon))
+        {
+            return ConsumableOutcome::NotReady;
+        }
+        // No effect above changes inventory, so the prechecked stack is still available.
+        self.player.inventory.consume_item(item_id, 1);
+        if self.upgrades != upgrades {
+            // use_consumable_item already applied the upgrade to the live vitals.
+            self.equip_stats = self.evaluated_equipment();
+        }
+        // Direct consumption uses the starter potion timing. The effect's own
+        // validation (including sickness) remains independent of the pose.
+        let style =
+            if self.upgrades != upgrades || matches!(outcome, ConsumableOutcome::Summoned(_)) {
+                AnimUseStyle::HoldUp
+            } else {
+                AnimUseStyle::Drink
+            };
+        let angle = if self.player_anim.facing_right {
+            0.0
+        } else {
+            core::f32::consts::PI
+        };
+        self.begin_item_use(style, angle, 17);
+        self.record_vitals_change(before);
+        outcome
     }
 
     /// Attach a loaded catalog and return the updated session.
@@ -499,7 +748,7 @@ impl GameSession {
     pub fn step(&mut self, input: SessionInput) -> SessionTickSummary {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        self.item_use_cooldown = self.item_use_cooldown.saturating_sub(1);
+        self.player_immune_ticks = self.player_immune_ticks.saturating_sub(1);
 
         // 1. Advance world clock, weather, and events.
         let mut event_notices = self.events.tick(
@@ -508,7 +757,9 @@ impl GameSession {
         );
 
         // 2. Player physics, companions, fishing, and world edits.
+        self.recompute_equipment();
         self.step_player(input.move_input);
+        self.step_player_animation();
         let pet_center = player_center(&self.player);
         let facing = if self.player.body.velocity.x < -0.01 {
             -1
@@ -542,7 +793,11 @@ impl GameSession {
             None
         };
 
-        // 4. Projectile use, bosses, NPCs, projectile stepping, and combat hits.
+        // 4. Natural spawning, projectile use, bosses, NPCs, and combat hits.
+        if tick % 30 == 0 {
+            self.refresh_biome();
+        }
+        self.step_spawner();
         if let Some((proj_id, aim_or_velocity, damage)) = input.use_projectile {
             self.spawn_player_projectile(proj_id, aim_or_velocity, damage);
         }
@@ -558,7 +813,13 @@ impl GameSession {
         // 6. Dropped item physics, shimmer conversion, merging, and pickup.
         self.step_dropped_items();
 
-        // 7. Windowed lighting around the player camera.
+        // 7. Advance effects once, including particles created by this tick.
+        self.dust.step();
+        self.gore
+            .step(|position| tile_is_solid(&self.world, pixel_tile(position)));
+        self.combat_text.step();
+
+        // 8. Windowed lighting around the player camera.
         self.recompute_light();
 
         SessionTickSummary {
@@ -571,6 +832,34 @@ impl GameSession {
             active_npcs: self.npcs.active_count(),
             active_projectiles: self.projectiles.active_count(),
         }
+    }
+
+    fn begin_item_use(&mut self, style: AnimUseStyle, angle: f32, duration: u16) {
+        self.item_use_cooldown = duration;
+        self.item_use_duration = duration;
+        self.item_use_style = style;
+        self.item_aim_angle = angle;
+    }
+
+    fn step_player_animation(&mut self) {
+        let body = &self.player.body;
+        let progress = (self.item_use_cooldown > 0)
+            .then(|| 1.0 - f32::from(self.item_use_cooldown) / f32::from(self.item_use_duration));
+        self.player_anim.step(PlayerAnimInput {
+            velocity: body.velocity,
+            on_ground: body.on_ground,
+            in_water: body.wet || body.honey_wet || body.lava_wet || body.shimmer_wet,
+            mounted: self.active_mount.is_some(),
+            grappling: self
+                .grapple
+                .as_ref()
+                .is_some_and(|hook| hook.latched_count() > 0),
+            item_use_progress: progress,
+            use_style: self.item_use_style,
+            aim_angle_rad: self.item_aim_angle,
+            ..PlayerAnimInput::default()
+        });
+        self.item_use_cooldown = self.item_use_cooldown.saturating_sub(1);
     }
 
     fn step_player(&mut self, move_input: MoveInput) {
@@ -591,7 +880,18 @@ impl GameSession {
             .as_ref()
             .is_some_and(|grapple| !grapple.arms.is_empty());
 
-        if !has_mount && !has_wings && !has_grapple {
+        let extra_jump = !has_mount
+            && !has_grapple
+            && !self.player.body.on_ground
+            && move_input.jump_pressed
+            && self.extra_jumps_used < self.equip_stats.extra_jumps;
+        if extra_jump {
+            let params = PhysicsParams::default();
+            self.player.body.velocity.y = -params.jump_speed;
+            self.player.body.jump_ticks_remaining = params.jump_hold_ticks;
+            self.extra_jumps_used += 1;
+            self.step_body_physics(&params, move_input);
+        } else if !has_mount && !has_wings && !has_grapple {
             let params = PhysicsParams::default();
             self.step_body_physics(&params, move_input);
         } else {
@@ -613,9 +913,35 @@ impl GameSession {
             self.step_grapple_and_pull();
         }
 
+        if self.player.body.on_ground {
+            self.extra_jumps_used = 0;
+        }
         let moving = move_input.move_x != 0.0 || self.player.body.velocity.x.abs() > 0.01;
+        let before = self.player.vitals;
         self.player.vitals.step_regen(moving, &self.player.buffs);
         self.player.buffs.tick_all();
+        self.record_vitals_change(before);
+    }
+
+    fn record_vitals_change(&mut self, before: Vitals) {
+        let center = player_center(&self.player);
+        let delta = self.player.vitals.life - before.life;
+        if delta < 0 {
+            self.combat_text
+                .spawn(CombatTextKind::DamagePlayer, -delta, center);
+            self.dust
+                .spawn_blood_splatter(center, Vec2::ZERO, 5, &mut self.particle_rng);
+        } else if delta > 0 {
+            self.combat_text
+                .spawn(CombatTextKind::HealLife, delta, center);
+        }
+        if self.player.vitals.mana > before.mana {
+            self.combat_text.spawn(
+                CombatTextKind::HealMana,
+                self.player.vitals.mana - before.mana,
+                center,
+            );
+        }
         if self.player.vitals.life <= 0 {
             self.player.alive = false;
             self.player.respawn_timer = RESPAWN_DELAY_TICKS;
@@ -762,6 +1088,8 @@ impl GameSession {
     }
 
     fn respawn_player(&mut self) {
+        self.extra_jumps_used = 0;
+        self.player_immune_ticks = 0;
         self.player.alive = true;
         self.player.respawn_timer = 0;
         self.player.body = initial_body(&self.world, self.player.spawn);
@@ -802,6 +1130,23 @@ impl GameSession {
         if !self.world.clear_tile(pos) {
             return false;
         }
+        let center = Vec2::new(
+            (pos.x as f32 + 0.5) * TILE_SIZE_F32,
+            (pos.y as f32 + 0.5) * TILE_SIZE_F32,
+        );
+        let dust_id = match tile_id.get() {
+            2 | 23 | 60 | 109 | 199 => 2, // grasses
+            5 | 19 | 30 => 3,             // wood
+            1 | 25 | 117 | 203 => 6,      // stone
+            53 | 112 | 116 | 234 => 7,    // sand
+            _ => 1,
+        };
+        self.dust.spawn_tile_dig_burst(
+            center,
+            DustId::new(dust_id).unwrap_or(DustId::MIN),
+            6,
+            &mut self.particle_rng,
+        );
         framing::reframe_with_neighbors(&mut self.world, pos);
         enqueue_liquid_neighbors(&mut self.liquids, &self.world, pos);
         if let Some(item_id) = drop_item {
@@ -943,6 +1288,7 @@ impl GameSession {
             }
             consume = false;
         } else if def.heal_life > 0 || def.heal_mana > 0 || def.buff_type.is_some() {
+            let before = self.player.vitals;
             if def.heal_life > 0 {
                 self.player.vitals.life =
                     (self.player.vitals.life + def.heal_life).min(self.player.vitals.max_life);
@@ -956,6 +1302,7 @@ impl GameSession {
             {
                 let _ = self.player.buffs.add(buff_id, def.buff_time);
             }
+            self.record_vitals_change(before);
             used = true;
         } else if let Some(proj_id) = def.shoot {
             let mana_cost = i32::from(def.mana);
@@ -1004,7 +1351,8 @@ impl GameSession {
         if consume && has_item {
             let _ = self.player.inventory.consume_item(item_id, 1);
         }
-        self.item_use_cooldown = def.use_time;
+        let angle = aim_angle(resolve_aim_direction(center, aim, &self.player));
+        self.begin_item_use(animation_style(def.use_style), angle, def.use_time);
         true
     }
 
@@ -1047,12 +1395,13 @@ impl GameSession {
         let request = HitRequest {
             base_damage: def.damage,
             knockback: def.knockback,
-            crit_chance_pct: def.crit.max(0) as u8,
+            crit_chance_pct: (i32::from(def.crit) + self.equip_stats.melee_crit_bonus).clamp(0, 100)
+                as u8,
             armor_penetration: 0,
             damage_class: DamageClass::Melee,
             hit_direction: direction,
             variance_roll: 0.0,
-            crit_roll: 100,
+            crit_roll: self.combat_rng.range_i32(0, 100) as u8,
         };
         let defender = DefenderStats {
             defense: npc.defense,
@@ -1065,7 +1414,12 @@ impl GameSession {
         let Some(hit) = resolve_hit(request, defender) else {
             return false;
         };
-        self.apply_npc_hit(npc_slot, hit.final_damage, hit.knockback_velocity);
+        self.apply_npc_damage(
+            npc_slot,
+            hit.final_damage,
+            hit.knockback_velocity,
+            hit.is_crit,
+        );
         true
     }
 
@@ -1112,6 +1466,21 @@ impl GameSession {
         let is_day = self.events.day_time;
         self.npcs.step_all(&self.world, &targets, is_day);
 
+        // Only the first contact in slot order can land before hurt immunity.
+        let body = &self.player.body;
+        if self.player_immune_ticks == 0
+            && let Some(npc) = self.npcs.slots.iter().find(|npc| {
+                let offset = npc.center() - center;
+                npc.active
+                    && !npc.friendly
+                    && npc.damage > 0
+                    && offset.x.abs() * 2.0 < body.width + npc.width
+                    && offset.y.abs() * 2.0 < body.height + npc.height
+            })
+        {
+            self.hit_player(npc.damage);
+        }
+
         let mut owner_positions = Vec::with_capacity(1 + self.npcs.active_count());
         let mut npc_slots = Vec::with_capacity(self.npcs.active_count());
         owner_positions.push(center);
@@ -1128,17 +1497,50 @@ impl GameSession {
         }
     }
 
+    fn hit_player(&mut self, damage: i32) {
+        if !self.player.alive || damage <= 0 {
+            return;
+        }
+        let request = HitRequest {
+            base_damage: damage,
+            knockback: 0.0,
+            crit_chance_pct: 0,
+            armor_penetration: 0,
+            damage_class: DamageClass::Generic,
+            hit_direction: 0,
+            variance_roll: 0.0,
+            crit_roll: 100,
+        };
+        let defender = DefenderStats {
+            defense: self.equip_stats.defense,
+            damage_reduction: self.equip_stats.damage_reduction_percent as f32 / 100.0,
+            knockback_resist: 0.0,
+            is_player: true,
+            difficulty: self.difficulty,
+            immune_ticks: self.player_immune_ticks,
+        };
+        if let Some(hit) = resolve_hit(request, defender) {
+            let before = self.player.vitals;
+            self.player.vitals.life = (before.life - hit.final_damage).max(0);
+            self.player_immune_ticks = hit.granted_immune_ticks;
+            self.record_vitals_change(before);
+        }
+    }
+
     fn resolve_projectile_event(&mut self, event: ProjectileHitEvent, npc_slots: &[usize]) {
         let ProjectileHitKind::EntityHit(entity) = event.kind else {
             return;
         };
+        let Some(projectile) = self.projectiles.get(event.proj_slot).copied() else {
+            return;
+        };
         if entity == 0 {
+            if projectile.hostile {
+                self.hit_player(projectile.damage);
+            }
             return;
         }
         let Some(&npc_slot) = npc_slots.get(entity - 1) else {
-            return;
-        };
-        let Some(projectile) = self.projectiles.get(event.proj_slot).copied() else {
             return;
         };
         if !projectile.friendly {
@@ -1177,27 +1579,45 @@ impl GameSession {
     }
 
     fn apply_npc_hit(&mut self, npc_slot: usize, damage: i32, knockback: Vec2) {
-        let Some(npc) = self.npcs.get(npc_slot).copied() else {
-            return;
-        };
-        if !npc.active {
+        self.apply_npc_damage(npc_slot, damage, knockback, false);
+    }
+
+    fn apply_npc_damage(&mut self, npc_slot: usize, damage: i32, knockback: Vec2, crit: bool) {
+        if !self.npcs.apply_damage(npc_slot, damage) {
             return;
         }
+        let Some(npc) = self.npcs.get_mut(npc_slot) else {
+            return;
+        };
         let npc_id = npc.npc_id;
         let friendly = npc.friendly;
         let center = npc.center();
-        self.npcs.apply_damage(npc_slot, damage);
-        if let Some(npc_mut) = self.npcs.get_mut(npc_slot)
-            && npc_mut.active
+        let kind = if crit {
+            CombatTextKind::CritEnemy
+        } else {
+            CombatTextKind::DamageEnemy
+        };
+        self.combat_text.spawn(kind, damage, center);
+        if matches!(npc.ai_style, NpcAiStyle::Slime | NpcAiStyle::KingSlime)
+            || matches!(npc_id.get(), 59 | 147 | 153)
         {
-            npc_mut.velocity.x += knockback.x;
-            npc_mut.velocity.y += knockback.y;
+            self.dust.spawn_tile_dig_burst(
+                center,
+                DustId::new(4).unwrap_or(DustId::MIN),
+                5,
+                &mut self.particle_rng,
+            );
+        } else {
+            self.dust
+                .spawn_blood_splatter(center, knockback, 5, &mut self.particle_rng);
         }
-        let died = self
-            .npcs
-            .get(npc_slot)
-            .is_some_and(|npc| !npc.active || npc.life <= 0);
-        if died {
+        if npc.active {
+            npc.velocity.x += knockback.x;
+            npc.velocity.y += knockback.y;
+        } else {
+            let velocity = Vec2::new(self.particle_rng.range_f32(-2.0, 2.0), -3.0);
+            self.gore
+                .spawn_gore(npc_id.get(), center, velocity, 1.0, 180, false);
             self.spawn_npc_drops(npc_id, center, friendly);
         }
     }
@@ -1377,7 +1797,9 @@ impl GameSession {
         let mut projectile = Projectile::new(
             shot.proj_id,
             ProjAiStyle::Bullet,
-            0,
+            // Boss parts live outside owner_positions. Index zero is the player
+            // and the projectile engine skips collisions with its owner.
+            usize::MAX,
             shot.origin,
             shot.velocity,
             shot.damage,
@@ -2304,7 +2726,10 @@ fn player_center(player: &SessionPlayer) -> Vec2 {
 }
 
 fn player_tile(player: &SessionPlayer) -> IVec2 {
-    let center = player_center(player);
+    pixel_tile(player_center(player))
+}
+
+fn pixel_tile(center: Vec2) -> IVec2 {
     IVec2::new(
         floor_to_i32(center.x / TILE_SIZE_F32),
         floor_to_i32(center.y / TILE_SIZE_F32),
@@ -2367,6 +2792,51 @@ fn tile_is_solid(world: &WorldTiles, tile: IVec2) -> bool {
     world
         .get(tile)
         .is_some_and(|cell| cell.active.is_some() && !cell.actuated)
+}
+
+fn animation_style(style: UseStyle) -> AnimUseStyle {
+    match style {
+        UseStyle::None | UseStyle::HiddenAnimation => AnimUseStyle::None,
+        UseStyle::Swing | UseStyle::GolfPlay | UseStyle::MowTheLawn => AnimUseStyle::Swing,
+        UseStyle::Thrust | UseStyle::Rapier => AnimUseStyle::Thrust,
+        UseStyle::HoldUp | UseStyle::RaiseLamp => AnimUseStyle::HoldUp,
+        UseStyle::Shoot | UseStyle::Guitar => AnimUseStyle::Shoot,
+        UseStyle::EatFood | UseStyle::DrinkLong | UseStyle::DrinkOld | UseStyle::DrinkLiquid => {
+            AnimUseStyle::Drink
+        }
+    }
+}
+
+// Approximate atan on the smaller/larger component ratio, then restore the
+// quadrant. resolve_aim_direction always returns a nonzero direction.
+fn aim_angle(direction: Vec2) -> f32 {
+    use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let x = direction.x.abs();
+    let y = direction.y.abs();
+    let ratio = x.min(y) / x.max(y);
+    let mut angle = ratio * (FRAC_PI_4 + 0.273 * (1.0 - ratio));
+    if y > x {
+        angle = FRAC_PI_2 - angle;
+    }
+    if direction.x < 0.0 {
+        angle = PI - angle;
+    }
+    angle.copysign(direction.y)
+}
+
+fn summoned_boss(summon: BossSummon) -> BossKind {
+    match summon {
+        BossSummon::KingSlime => BossKind::KingSlime,
+        BossSummon::EyeOfCthulhu => BossKind::EyeOfCthulhu,
+        BossSummon::EaterOfWorlds => BossKind::EaterOfWorlds,
+        BossSummon::BrainOfCthulhu => BossKind::BrainOfCthulhu,
+        BossSummon::QueenBee => BossKind::QueenBee,
+        BossSummon::TheTwins => BossKind::TheTwins,
+        BossSummon::TheDestroyer => BossKind::TheDestroyer,
+        BossSummon::SkeletronPrime => BossKind::SkeletronPrime,
+        BossSummon::Plantera => BossKind::Plantera,
+        BossSummon::MoonLord => BossKind::MoonLord,
+    }
 }
 
 fn boss_loot_npc_id(kind: BossKind) -> Option<tr_core::NpcId> {
@@ -3092,6 +3562,339 @@ mod tests {
             floor_y,
             height as i32 - 1,
         )
+    }
+
+    fn has_text(session: &GameSession, kind: CombatTextKind, value: i32) -> bool {
+        session
+            .combat_text
+            .texts()
+            .iter()
+            .any(|text| text.active && text.kind == kind && text.value == value)
+    }
+
+    #[test]
+    fn mining_and_combat_effects_replay_and_expire_without_changing_loot() {
+        let mut a = flat_session(30, 20, 15, 10);
+        let mut b = a.clone();
+        let pos = IVec2::new(7, 15);
+        for session in [&mut a, &mut b] {
+            let summary = session.step(SessionInput {
+                mine_tile: Some(pos),
+                ..SessionInput::default()
+            });
+            assert_eq!(summary.tiles_mined, 1);
+            let mined = session.dust.active_count();
+            assert!(mined > 0);
+            assert!(
+                session
+                    .dust
+                    .dust()
+                    .iter()
+                    .filter(|dust| dust.active)
+                    .all(|dust| pixel_tile(dust.position) == pos)
+            );
+            let slime = Npc::new(
+                vanilla_template(NpcId::new(1).unwrap()),
+                Vec2::new(192.0, 216.0),
+            );
+            let target = slime.center();
+            assert_eq!(session.npcs.spawn(slime), Some(0));
+            session.step(SessionInput {
+                use_projectile: Some((raw_proj(1), target, 5)),
+                ..SessionInput::default()
+            });
+            assert_eq!(session.npcs.get(0).unwrap().life, 20);
+            assert!(has_text(session, CombatTextKind::DamageEnemy, 5));
+            assert!(session.dust.active_count() > mined);
+            assert!(session.gore.is_empty());
+            let weapon = ItemDef {
+                damage: 10,
+                crit: 100,
+                ..base_fallback_item(item(24), 1)
+            };
+            assert!(session.melee_strike(&weapon));
+            assert!(has_text(session, CombatTextKind::CritEnemy, 20));
+            assert!(!session.gore.is_empty());
+            assert_eq!(session.npcs.active_count(), 0);
+            for drop in [item(23), item(71)] {
+                assert!(
+                    session
+                        .dropped_items
+                        .items
+                        .iter()
+                        .any(|entry| entry.active && entry.stack.item_id == drop)
+                );
+            }
+        }
+        for elapsed in 0..=180 {
+            if matches!(elapsed, 0 | 30 | 120 | 180) {
+                assert_eq!(a.dust, b.dust);
+                assert_eq!(a.gore, b.gore);
+                assert_eq!(a.combat_text, b.combat_text);
+                assert_eq!(a.particle_rng, b.particle_rng);
+            }
+            if elapsed < 180 {
+                assert_eq!(
+                    a.step(SessionInput::default()),
+                    b.step(SessionInput::default())
+                );
+            }
+        }
+        assert!(a.dust.is_empty() && a.gore.is_empty() && a.combat_text.is_empty());
+    }
+
+    #[test]
+    fn armor_reduces_hostile_projectile_damage_and_immunity_blocks_contact() {
+        let mut session = flat_session(30, 20, 15, 10);
+        session.player.inventory.armor =
+            [123, 124, 125].map(|id| Some(ItemStack::new(item(id), 1, 1)));
+        let center = player_center(&session.player);
+        session.spawn_boss_projectile(BossProjectileSpawn {
+            origin: center,
+            velocity: Vec2::ZERO,
+            damage: 20,
+            proj_id: raw_proj(1),
+        });
+        session.step(SessionInput::default());
+        assert_eq!(session.equip_stats.defense, 16);
+        assert_eq!(session.player.vitals.life, 88);
+        assert!(has_text(&session, CombatTextKind::DamagePlayer, 12));
+        assert!(!session.dust.is_empty());
+        let zombie = Npc::new(
+            vanilla_template(NpcId::new(3).unwrap()),
+            session.player.body.position,
+        );
+        session.npcs.spawn(zombie);
+        session.step(SessionInput::default());
+        assert_eq!(session.player.vitals.life, 88);
+        session.player_immune_ticks = 1;
+        session.step(SessionInput::default());
+        assert_eq!(session.player.vitals.life, 82);
+        assert!(has_text(&session, CombatTextKind::DamagePlayer, 6));
+    }
+
+    #[test]
+    fn consumables_apply_upgrades_sickness_and_summons_only_on_success() {
+        use crate::item_behaviors::POTION_SICKNESS_TICKS;
+        let mut session = flat_session(30, 20, 15, 10);
+        let crystal = item(29);
+        let potion = item(188);
+        let eye = item(43);
+        assert_eq!(
+            session.use_consumable(crystal),
+            ConsumableOutcome::NotConsumable
+        );
+        for id in [crystal, potion, potion, eye, eye] {
+            session.grant_player_item(id, 1);
+        }
+        assert_eq!(session.player.vitals.max_life, 100);
+        assert_eq!(session.use_consumable(crystal), ConsumableOutcome::Used);
+        assert_eq!(session.player.inventory.count_item(crystal), 0);
+        assert_eq!(session.player.vitals.max_life, 120);
+        assert_eq!(session.equip_stats.max_life_bonus, 20);
+        assert_eq!(session.upgrades.life_crystals, 1);
+        session.player.vitals.life = 50;
+        assert_eq!(session.use_consumable(potion), ConsumableOutcome::Used);
+        assert_eq!(session.player.vitals.life, 120);
+        assert!(has_text(&session, CombatTextKind::HealLife, 70));
+        let sickness = tr_core::BuffId::new(21).unwrap();
+        assert_eq!(
+            session.player.buffs.remaining_ticks(sickness),
+            Some(POTION_SICKNESS_TICKS)
+        );
+        assert_eq!(
+            session.use_consumable(potion),
+            ConsumableOutcome::OnCooldown
+        );
+        assert_eq!(session.player.inventory.count_item(potion), 1);
+        session.step(SessionInput::default());
+        assert_eq!(session.player_anim.body_frame, 2);
+        assert_eq!(
+            session.player.buffs.remaining_ticks(sickness),
+            Some(POTION_SICKNESS_TICKS - 1)
+        );
+        assert_eq!(session.use_consumable(eye), ConsumableOutcome::WrongTime);
+        assert_eq!(session.player.inventory.count_item(eye), 2);
+        assert!(session.active_boss.is_none());
+        session.events.day_time = false;
+        assert_eq!(
+            session.use_consumable(eye),
+            ConsumableOutcome::Summoned(BossSummon::EyeOfCthulhu)
+        );
+        assert_eq!(
+            session.active_boss.as_ref().unwrap().kind,
+            BossKind::EyeOfCthulhu
+        );
+        assert_eq!(session.use_consumable(eye), ConsumableOutcome::NotReady);
+        assert_eq!(session.player.inventory.count_item(eye), 1);
+    }
+
+    #[test]
+    fn permanent_upgrades_buff_potions_and_live_biome_validation() {
+        let mut session = flat_session(40, 30, 15, 20);
+        for id in [1291, 109, 189, 292, 70] {
+            session.grant_player_item(item(id), 1);
+        }
+        assert_eq!(
+            session.use_consumable(item(1291)),
+            ConsumableOutcome::NotReady
+        );
+        session.upgrades.life_crystals = PermanentUpgrades::MAX_LIFE_CRYSTALS;
+        assert_eq!(session.use_consumable(item(1291)), ConsumableOutcome::Used);
+        assert_eq!(session.use_consumable(item(109)), ConsumableOutcome::Used);
+        session.player.vitals.mana = 0;
+        assert_eq!(session.use_consumable(item(189)), ConsumableOutcome::Used);
+        assert_eq!(session.use_consumable(item(292)), ConsumableOutcome::Used);
+        session.step(SessionInput::default());
+        assert_eq!(session.player.vitals.max_life, 405);
+        assert_eq!(session.player.vitals.max_mana, 40);
+        assert_eq!(session.player.vitals.mana, 40);
+        for buff in [94, 5] {
+            assert!(
+                session
+                    .player
+                    .buffs
+                    .has_buff(tr_core::BuffId::new(buff).unwrap())
+            );
+        }
+        assert_eq!(
+            session.use_consumable(item(70)),
+            ConsumableOutcome::WrongBiome
+        );
+        for x in 0..40 {
+            for y in 16..24 {
+                session.world.set_tile(IVec2::new(x, y), tile(25));
+            }
+        }
+        assert_eq!(
+            session.use_consumable(item(70)),
+            ConsumableOutcome::Summoned(BossSummon::EaterOfWorlds)
+        );
+        assert_eq!(session.player.inventory.count_item(item(70)), 0);
+    }
+
+    #[test]
+    fn imported_vitals_survive_ticks_and_gain_each_upgrade_once() {
+        let mut session = flat_session(30, 20, 15, 10);
+        session.player.vitals = Vitals::new(400, 60);
+        session.step(SessionInput::default());
+        assert_eq!(session.player.vitals, Vitals::new(400, 60));
+        for id in [1291, 109] {
+            session.grant_player_item(item(id), 1);
+            assert_eq!(session.use_consumable(item(id)), ConsumableOutcome::Used);
+        }
+        session.recompute_equipment();
+        session.step(SessionInput::default());
+        assert_eq!(session.player.vitals, Vitals::new(405, 80));
+    }
+
+    #[test]
+    fn biome_refresh_and_opt_in_spawning_follow_the_same_seed_and_budget() {
+        let mut a = flat_session(36, 24, 14, 18);
+        assert!(!a.auto_spawn_enabled);
+        assert!(!a.refresh_biome().has(BiomeFlags::JUNGLE));
+        let initial_rng = a.spawner_rng.clone();
+        for x in 0..36 {
+            for y in 15..19 {
+                a.world.set_tile(IVec2::new(x, y), tile(60));
+            }
+        }
+        for _ in 0..29 {
+            a.step(SessionInput::default());
+        }
+        assert!(!a.current_biome.has(BiomeFlags::JUNGLE));
+        a.step(SessionInput::default());
+        assert!(a.current_biome.has(BiomeFlags::JUNGLE));
+        assert_eq!(a.refresh_biome().jungle, 144);
+        assert_eq!(a.spawner_rng, initial_rng);
+        let mut b = a.clone();
+        a.set_auto_spawn(true);
+        b.set_auto_spawn(true);
+        // Extra visual draws must not change the chosen pocket or NPC.
+        b.particle_rng.next_u64();
+        let interval = compute_spawn_budget(a.current_biome.depth, &SpawnModifiers::default())
+            .spawn_interval_ticks as u64;
+        for elapsed in 1..=interval {
+            let summary = a.step(SessionInput::default());
+            assert_eq!(summary, b.step(SessionInput::default()));
+            assert_eq!(summary.active_npcs, usize::from(elapsed == interval));
+        }
+        assert_eq!(a.npcs.slots, b.npcs.slots);
+        assert_eq!(a.spawner_rng, b.spawner_rng);
+        assert_ne!(a.spawner_rng, initial_rng);
+        let npc = a.npcs.get(0).unwrap();
+        assert!(matches!(npc.npc_id.get(), 42 | 153));
+        assert!(!npc.friendly);
+        assert!((npc.center().x - player_center(&a.player).x).abs() > 6.0 * TILE_SIZE_F32);
+        a.set_auto_spawn(false);
+        let disabled_rng = a.spawner_rng.clone();
+        for _ in 0..interval {
+            a.step(SessionInput::default());
+        }
+        assert_eq!(a.spawner_rng, disabled_rng);
+    }
+
+    #[test]
+    fn player_animation_tracks_locomotion_and_equipped_extra_jump() {
+        use crate::player_anim::{FRAME_IDLE, FRAME_JUMP, FRAME_WALK_FIRST, FRAME_WALK_LAST};
+        let mut session = flat_session(36, 36, 25, 12);
+        session.player.inventory.accessories[0] = Some(ItemStack::new(item(53), 1, 1));
+        session.step(SessionInput::default());
+        assert_eq!(session.equip_stats.extra_jumps, 1);
+        assert_eq!(session.player_anim.leg_frame, FRAME_IDLE);
+        session.step(SessionInput {
+            move_input: MoveInput {
+                move_x: 1.0,
+                ..MoveInput::default()
+            },
+            ..SessionInput::default()
+        });
+        assert!((FRAME_WALK_FIRST..=FRAME_WALK_LAST).contains(&session.player_anim.leg_frame));
+        let jump = SessionInput {
+            move_input: MoveInput {
+                jump: true,
+                jump_pressed: true,
+                ..MoveInput::default()
+            },
+            ..SessionInput::default()
+        };
+        session.step(jump);
+        assert_eq!(session.player_anim.leg_frame, FRAME_JUMP);
+        for _ in 0..18 {
+            session.step(SessionInput::default());
+        }
+        assert!(session.player.body.velocity.y > 0.0);
+        session.step(jump);
+        let speed = session.player.body.velocity.y;
+        assert!(speed < 0.0);
+        session.recompute_equipment();
+        session.step(SessionInput::default());
+        session.step(jump);
+        assert!(session.player.body.velocity.y > speed);
+        session.player.inventory.accessories[0] = None;
+        session.recompute_equipment();
+        assert_eq!(session.equip_stats.extra_jumps, 0);
+    }
+
+    #[test]
+    fn player_pose_follows_use_cooldown_water_and_mount() {
+        use crate::player_anim::{FRAME_IDLE, FRAME_SIT_MOUNT, FRAME_SWIM_CLIMB};
+        let mut session = flat_session(30, 20, 15, 10);
+        assert!(session.use_item(item(43), Vec2::new(-1.0, 0.0)));
+        for _ in 0..29 {
+            session.step(SessionInput::default());
+            assert_eq!(session.player_anim.body_frame, 2);
+            assert!(!session.player_anim.facing_right);
+        }
+        session.step(SessionInput::default());
+        assert_eq!(session.player_anim.body_frame, FRAME_IDLE);
+        let center = player_tile(&session.player);
+        session.world.set_liquid(center, LiquidKind::Water, 255);
+        session.step(SessionInput::default());
+        assert_eq!(session.player_anim.body_frame, FRAME_SWIM_CLIMB);
+        session.equip_mount(Some(MountKind::Jump));
+        session.step(SessionInput::default());
+        assert_eq!(session.player_anim.body_frame, FRAME_SIT_MOUNT);
     }
 
     fn synthetic_trrec1_book(

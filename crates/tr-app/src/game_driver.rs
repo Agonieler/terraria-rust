@@ -8,11 +8,14 @@
 //! compiles for both desktop and Android targets.
 
 use crate::audio::{AudioClip, AudioMixer, PlayParams, SoundClipId};
+use crate::live_client::LiveClient;
 use crate::renderer::{RenderActor, RenderHud, RenderProjectile, SceneOverlay};
 use tr_core::{Color, IVec2, ItemId, Rect, TileId, Vec2};
+use tr_protocol::packet::PacketMessage;
 use tr_render::Camera2D;
 use tr_sim::physics::MoveInput;
 use tr_sim::session::{GameSession, SessionInput};
+use tr_sim::spawner::{BiomeFlags, DepthZone, scan_biomes};
 use tr_sim::tiles::TILE_SIZE_F32;
 use tr_ui::hud::MAX_HOTBAR_SLOTS;
 use tr_ui::{ButtonAction, ControlLayout, MapState, Touch, TouchState, UiState};
@@ -37,6 +40,9 @@ const AIM_REACH_PX: f32 = 192.0;
 const ACCUMULATOR_EPSILON: f32 = 1e-5;
 const HEALING_POTION_ITEM_ID: u16 = 28;
 const HOTBAR_SLOT_LIMIT: usize = tr_sim::inventory::HOTBAR_SLOTS;
+const AUDIO_MAX_DISTANCE_PX: f32 = 960.0;
+const MUSIC_CROSSFADE_SECONDS: f32 = 1.25;
+const LIVE_PLAYER_UPDATE_INTERVAL_TICKS: u64 = 3;
 
 /// Raw keyboard and mouse input sampled for one desktop frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -117,7 +123,7 @@ pub struct DriverFrameResult {
 }
 
 /// Sound effect slots triggered by [`GameDriver`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriverSound {
     /// A tile was mined.
     TileMined,
@@ -127,34 +133,307 @@ pub enum DriverSound {
     PlayerHurt,
     /// The local player healed life.
     PlayerHeal,
+    /// The local player jumped.
+    Jump,
+    /// An item was picked up.
+    Pickup,
+    /// An item was crafted.
+    Craft,
+    /// A boss awakened or roared.
+    BossRoar,
+    /// The player entered water.
+    Splash,
+    /// Alias for [`DriverSound::TileMined`].
+    Dig,
+    /// Alias for [`DriverSound::TileMined`].
+    Mine,
+    /// Alias for [`DriverSound::TilePlaced`].
+    Place,
+    /// Alias for [`DriverSound::PlayerHurt`].
+    Hurt,
+    /// Alias for [`DriverSound::PlayerHeal`].
+    Heal,
+}
+
+impl DriverSound {
+    /// Collapse alias variants onto the canonical slot.
+    pub const fn canonical(self) -> Self {
+        match self {
+            Self::Dig | Self::Mine | Self::TileMined => Self::TileMined,
+            Self::Place | Self::TilePlaced => Self::TilePlaced,
+            Self::Hurt | Self::PlayerHurt => Self::PlayerHurt,
+            Self::Heal | Self::PlayerHeal => Self::PlayerHeal,
+            Self::Jump => Self::Jump,
+            Self::Pickup => Self::Pickup,
+            Self::Craft => Self::Craft,
+            Self::BossRoar => Self::BossRoar,
+            Self::Splash => Self::Splash,
+        }
+    }
+}
+
+/// Background music zones selected from the local player's environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MusicZone {
+    /// Surface daytime forest / neutral overworld music.
+    #[default]
+    OverworldDay,
+    /// Surface nighttime forest / neutral overworld music.
+    OverworldNight,
+    /// Shallow underground layer.
+    Underground,
+    /// Deep cavern layer.
+    Cavern,
+    /// Underworld / hell layer.
+    Underworld,
+    /// Active boss encounter music.
+    Boss,
+    /// Corruption biome music.
+    Corruption,
+    /// Crimson biome music.
+    Crimson,
+    /// Snow / ice biome music.
+    Snow,
+    /// Desert biome music.
+    Desert,
+    /// Jungle biome music.
+    Jungle,
+    /// Hallow biome music.
+    Hallow,
+    /// Ocean biome music.
+    Ocean,
+}
+
+/// Complete mapping from driver sound events and music zones to clip handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriverAudioBindings {
+    /// Sound clip for mining / digging a tile.
+    pub tile_mined: Option<SoundClipId>,
+    /// Alias field for mining / digging a tile.
+    pub dig: Option<SoundClipId>,
+    /// Alias field for mining / digging a tile.
+    pub mine: Option<SoundClipId>,
+    /// Sound clip for placing a tile.
+    pub tile_placed: Option<SoundClipId>,
+    /// Alias field for placing a tile.
+    pub place: Option<SoundClipId>,
+    /// Sound clip for player damage.
+    pub player_hurt: Option<SoundClipId>,
+    /// Alias field for player damage.
+    pub hurt: Option<SoundClipId>,
+    /// Sound clip for player healing.
+    pub player_heal: Option<SoundClipId>,
+    /// Alias field for player healing.
+    pub heal: Option<SoundClipId>,
+    /// Sound clip for jumping.
+    pub jump: Option<SoundClipId>,
+    /// Sound clip for picking up items.
+    pub pickup: Option<SoundClipId>,
+    /// Sound clip for crafting.
+    pub craft: Option<SoundClipId>,
+    /// Sound clip for boss roars.
+    pub boss_roar: Option<SoundClipId>,
+    /// Sound clip for entering water.
+    pub splash: Option<SoundClipId>,
+    /// Music clip for daytime overworld.
+    pub overworld_day: Option<SoundClipId>,
+    /// Music clip for nighttime overworld.
+    pub overworld_night: Option<SoundClipId>,
+    /// Music clip for the underground layer.
+    pub underground: Option<SoundClipId>,
+    /// Music clip for the cavern layer.
+    pub cavern: Option<SoundClipId>,
+    /// Music clip for the underworld.
+    pub underworld: Option<SoundClipId>,
+    /// Music clip for boss encounters.
+    pub boss: Option<SoundClipId>,
+    /// Music clip for the Corruption biome.
+    pub corruption: Option<SoundClipId>,
+    /// Music clip for the Crimson biome.
+    pub crimson: Option<SoundClipId>,
+    /// Music clip for the Snow biome.
+    pub snow: Option<SoundClipId>,
+    /// Music clip for the Desert biome.
+    pub desert: Option<SoundClipId>,
+    /// Music clip for the Jungle biome.
+    pub jungle: Option<SoundClipId>,
+    /// Music clip for the Hallow biome.
+    pub hallow: Option<SoundClipId>,
+    /// Music clip for the Ocean biome.
+    pub ocean: Option<SoundClipId>,
+}
+
+impl DriverAudioBindings {
+    /// Create empty audio bindings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Assign or clear the clip handle for one sound event.
+    pub fn set_sound(&mut self, sound: DriverSound, clip: Option<SoundClipId>) {
+        match sound.canonical() {
+            DriverSound::TileMined => {
+                self.tile_mined = clip;
+                self.dig = clip;
+                self.mine = clip;
+            }
+            DriverSound::TilePlaced => {
+                self.tile_placed = clip;
+                self.place = clip;
+            }
+            DriverSound::PlayerHurt => {
+                self.player_hurt = clip;
+                self.hurt = clip;
+            }
+            DriverSound::PlayerHeal => {
+                self.player_heal = clip;
+                self.heal = clip;
+            }
+            DriverSound::Jump => self.jump = clip,
+            DriverSound::Pickup => self.pickup = clip,
+            DriverSound::Craft => self.craft = clip,
+            DriverSound::BossRoar => self.boss_roar = clip,
+            DriverSound::Splash => self.splash = clip,
+            DriverSound::Dig
+            | DriverSound::Mine
+            | DriverSound::Place
+            | DriverSound::Hurt
+            | DriverSound::Heal => {}
+        }
+    }
+
+    /// Look up the clip handle for one sound event.
+    pub fn sound(&self, sound: DriverSound) -> Option<SoundClipId> {
+        match sound {
+            DriverSound::TileMined => self.tile_mined.or(self.dig).or(self.mine),
+            DriverSound::Dig => self.dig.or(self.tile_mined).or(self.mine),
+            DriverSound::Mine => self.mine.or(self.tile_mined).or(self.dig),
+            DriverSound::TilePlaced => self.tile_placed.or(self.place),
+            DriverSound::Place => self.place.or(self.tile_placed),
+            DriverSound::PlayerHurt => self.player_hurt.or(self.hurt),
+            DriverSound::Hurt => self.hurt.or(self.player_hurt),
+            DriverSound::PlayerHeal => self.player_heal.or(self.heal),
+            DriverSound::Heal => self.heal.or(self.player_heal),
+            DriverSound::Jump => self.jump,
+            DriverSound::Pickup => self.pickup,
+            DriverSound::Craft => self.craft,
+            DriverSound::BossRoar => self.boss_roar,
+            DriverSound::Splash => self.splash,
+        }
+    }
+
+    /// Assign or clear the music clip for one zone.
+    pub fn set_music(&mut self, zone: MusicZone, clip: Option<SoundClipId>) {
+        match zone {
+            MusicZone::OverworldDay => self.overworld_day = clip,
+            MusicZone::OverworldNight => self.overworld_night = clip,
+            MusicZone::Underground => self.underground = clip,
+            MusicZone::Cavern => self.cavern = clip,
+            MusicZone::Underworld => self.underworld = clip,
+            MusicZone::Boss => self.boss = clip,
+            MusicZone::Corruption => self.corruption = clip,
+            MusicZone::Crimson => self.crimson = clip,
+            MusicZone::Snow => self.snow = clip,
+            MusicZone::Desert => self.desert = clip,
+            MusicZone::Jungle => self.jungle = clip,
+            MusicZone::Hallow => self.hallow = clip,
+            MusicZone::Ocean => self.ocean = clip,
+        }
+    }
+
+    /// Look up the music clip for one zone.
+    pub fn music(&self, zone: MusicZone) -> Option<SoundClipId> {
+        match zone {
+            MusicZone::OverworldDay => self.overworld_day,
+            MusicZone::OverworldNight => self.overworld_night,
+            MusicZone::Underground => self.underground,
+            MusicZone::Cavern => self.cavern,
+            MusicZone::Underworld => self.underworld,
+            MusicZone::Boss => self.boss,
+            MusicZone::Corruption => self.corruption,
+            MusicZone::Crimson => self.crimson,
+            MusicZone::Snow => self.snow,
+            MusicZone::Desert => self.desert,
+            MusicZone::Jungle => self.jungle,
+            MusicZone::Hallow => self.hallow,
+            MusicZone::Ocean => self.ocean,
+        }
+    }
+
+    /// Alias for [`Self::set_music`].
+    pub fn set_music_clip(&mut self, zone: MusicZone, clip: Option<SoundClipId>) {
+        self.set_music(zone, clip);
+    }
+
+    /// Alias for [`Self::music`].
+    pub fn music_clip(&self, zone: MusicZone) -> Option<SoundClipId> {
+        self.music(zone)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct DriverSounds {
-    tile_mined: Option<SoundClipId>,
-    tile_placed: Option<SoundClipId>,
-    player_hurt: Option<SoundClipId>,
-    player_heal: Option<SoundClipId>,
+struct ScreenShake {
+    intensity_px: f32,
+    duration_ticks: u16,
+    remaining_ticks: u16,
+    phase: u32,
 }
 
-impl DriverSounds {
-    fn clip(self, event: DriverSound) -> Option<SoundClipId> {
-        match event {
-            DriverSound::TileMined => self.tile_mined,
-            DriverSound::TilePlaced => self.tile_placed,
-            DriverSound::PlayerHurt => self.player_hurt,
-            DriverSound::PlayerHeal => self.player_heal,
+impl ScreenShake {
+    fn amplitude(&self) -> f32 {
+        if self.remaining_ticks == 0 || self.duration_ticks == 0 || self.intensity_px <= 0.0 {
+            return 0.0;
         }
+        let ratio = f32::from(self.remaining_ticks) / f32::from(self.duration_ticks.max(1));
+        self.intensity_px * ratio * ratio
     }
 
-    fn set(&mut self, event: DriverSound, clip: Option<SoundClipId>) {
-        match event {
-            DriverSound::TileMined => self.tile_mined = clip,
-            DriverSound::TilePlaced => self.tile_placed = clip,
-            DriverSound::PlayerHurt => self.player_hurt = clip,
-            DriverSound::PlayerHeal => self.player_heal = clip,
+    fn offset(&self) -> Vec2 {
+        let amplitude = self.amplitude();
+        if amplitude <= 0.0 {
+            return Vec2::ZERO;
+        }
+        let t = self.phase as f32;
+        Vec2::new(
+            (t * 1.9).sin() * amplitude,
+            (t * 2.7 + 0.7).cos() * amplitude,
+        )
+    }
+
+    fn add(&mut self, intensity_px: f32, duration_ticks: u16) {
+        if !intensity_px.is_finite() || intensity_px <= 0.0 || duration_ticks == 0 {
+            return;
+        }
+        if self.remaining_ticks == 0 || intensity_px >= self.amplitude() {
+            self.intensity_px = intensity_px;
+            self.duration_ticks = duration_ticks;
+            self.remaining_ticks = duration_ticks;
+        } else {
+            self.remaining_ticks = self.remaining_ticks.max(duration_ticks);
+            self.duration_ticks = self.duration_ticks.max(duration_ticks);
+        }
+        self.phase = 0;
+    }
+
+    fn tick(&mut self) {
+        if self.remaining_ticks > 0 {
+            self.remaining_ticks -= 1;
+            self.phase = self.phase.wrapping_add(1);
+            if self.remaining_ticks == 0 {
+                self.intensity_px = 0.0;
+                self.duration_ticks = 0;
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingTileEdit {
+    action: u8,
+    x: i16,
+    y: i16,
+    value: i16,
+    style: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,9 +492,21 @@ pub struct GameDriver {
     pub tick_count: u64,
     /// Viewport rectangle in screen pixels.
     pub viewport: Rect,
+    /// Optional live multiplayer client synchronized with the local session.
+    pub live_client: Option<LiveClient>,
     facing_right: bool,
     prev_move_up: bool,
-    sounds: DriverSounds,
+    sounds: DriverAudioBindings,
+    current_music_zone: Option<MusicZone>,
+    prev_boss_active: bool,
+    prev_wet: bool,
+    camera_base: Vec2,
+    shake: ScreenShake,
+    last_control_bits: u8,
+    live_player_sent: bool,
+    live_last_player_update_tick: u64,
+    live_pending_tile_edits: Vec<PendingTileEdit>,
+    live_outgoing: Vec<PacketMessage>,
     synced_layout: ControlLayout,
 }
 
@@ -248,12 +539,23 @@ impl GameDriver {
             paused: false,
             tick_count,
             viewport,
+            live_client: None,
             facing_right,
             prev_move_up: false,
-            sounds: DriverSounds::default(),
+            sounds: DriverAudioBindings::default(),
+            current_music_zone: None,
+            prev_boss_active: false,
+            prev_wet: false,
+            camera_base: Vec2::ZERO,
+            shake: ScreenShake::default(),
+            last_control_bits: 0,
+            live_player_sent: false,
+            live_last_player_update_tick: 0,
+            live_pending_tile_edits: Vec::new(),
+            live_outgoing: Vec::new(),
             synced_layout,
         };
-        driver.camera.position = player_center(&driver.session);
+        driver.camera_base = player_center(&driver.session);
         driver.clamp_camera_to_world();
         driver.sync_hud();
         driver.mark_explored();
@@ -284,13 +586,110 @@ impl GameDriver {
     /// Register an audio clip for one driver sound slot.
     pub fn register_sound(&mut self, event: DriverSound, clip: AudioClip) -> SoundClipId {
         let id = self.audio.register_clip(clip);
-        self.sounds.set(event, Some(id));
+        self.sounds.set_sound(event, Some(id));
         id
     }
 
     /// Assign or clear the clip handle used for one driver sound slot.
     pub fn set_sound_clip(&mut self, event: DriverSound, clip: Option<SoundClipId>) {
-        self.sounds.set(event, clip);
+        self.sounds.set_sound(event, clip);
+    }
+
+    /// Replace all sound effects and biome music bindings.
+    pub fn set_audio_bindings(&mut self, bindings: DriverAudioBindings) {
+        self.sounds = bindings;
+        self.current_music_zone = None;
+    }
+
+    /// Current audio bindings.
+    pub fn audio_bindings(&self) -> &DriverAudioBindings {
+        &self.sounds
+    }
+
+    /// Play one bound sound effect, spatially panning when a world source is provided.
+    pub fn trigger_sound(&mut self, sound: DriverSound, source_world: Option<Vec2>) -> bool {
+        let Some(clip) = self.sounds.sound(sound) else {
+            return false;
+        };
+        let params = match source_world {
+            Some(source) => {
+                let listener = player_center(&self.session);
+                PlayParams::spatial(listener, source, AUDIO_MAX_DISTANCE_PX, 1.0)
+            }
+            None => PlayParams::new(),
+        };
+        self.audio.play_sfx(clip, params)
+    }
+
+    /// Current selected biome music zone, if music has been evaluated yet.
+    pub fn current_music_zone(&self) -> Option<MusicZone> {
+        self.current_music_zone
+    }
+
+    /// Evaluate the active boss, depth layer, biome, and day/night clock,
+    /// crossfading music only when the zone changes.
+    pub fn update_biome_music(&mut self) {
+        let zone = self.detect_music_zone();
+        if self.current_music_zone == Some(zone) {
+            return;
+        }
+        self.current_music_zone = Some(zone);
+        let clip = self.sounds.music(zone);
+        self.audio.set_music_track(clip, MUSIC_CROSSFADE_SECONDS);
+    }
+
+    /// Add or refresh a decaying screen shake in viewport pixels.
+    pub fn add_screen_shake(&mut self, intensity_px: f32, duration_ticks: u16) {
+        self.shake.add(intensity_px, duration_ticks);
+        self.sync_camera_position();
+    }
+
+    /// Current screen-shake offset applied to the rendered camera.
+    pub fn screen_shake_offset(&self) -> Vec2 {
+        self.shake.offset()
+    }
+
+    /// Current decaying screen-shake amplitude in pixels.
+    pub fn screen_shake_intensity(&self) -> f32 {
+        self.shake.amplitude()
+    }
+
+    /// Whether a screen shake is currently active.
+    pub fn is_screen_shaking(&self) -> bool {
+        self.shake.remaining_ticks > 0 && self.shake.amplitude() > 0.0
+    }
+
+    /// Attach a live multiplayer client to synchronize outgoing packets.
+    pub fn attach_live_client(&mut self, client: LiveClient) {
+        self.live_client = Some(client);
+        self.live_player_sent = false;
+        self.live_last_player_update_tick = 0;
+        self.live_pending_tile_edits.clear();
+        self.live_outgoing.clear();
+    }
+
+    /// Drain queued outgoing multiplayer packets, throttling player updates.
+    pub fn drain_outgoing_packets(&mut self) -> Vec<tr_protocol::packet::PacketMessage> {
+        if self.live_client.is_none() {
+            return Vec::new();
+        }
+        if !self.live_player_sent {
+            self.maybe_queue_live_player_update(true);
+        }
+        let mut packets = core::mem::take(&mut self.live_outgoing);
+        if let Some(client) = self.live_client.as_ref() {
+            let edits = core::mem::take(&mut self.live_pending_tile_edits);
+            for edit in edits {
+                packets.push(client.build_tile_edit(
+                    edit.action,
+                    edit.x,
+                    edit.y,
+                    edit.value,
+                    edit.style,
+                ));
+            }
+        }
+        packets
     }
 
     /// Advance one rendered frame using desktop or mobile input.
@@ -311,6 +710,10 @@ impl GameDriver {
                 }
                 if raw.scroll_delta != 0 {
                     self.session.player.inventory.cycle_hotbar(raw.scroll_delta);
+                    let steps = raw.scroll_delta.unsigned_abs().min(100) as i32;
+                    let exponent = if raw.scroll_delta > 0 { steps } else { -steps };
+                    let zoom = self.camera.effective_zoom() * 1.1_f32.powi(exponent);
+                    self.set_zoom(zoom.clamp(MIN_CAMERA_ZOOM, MAX_CAMERA_ZOOM));
                 }
                 if raw.toggle_inventory {
                     self.ui.toggle_inventory();
@@ -378,6 +781,7 @@ impl GameDriver {
         if toggle_pause {
             self.paused = !self.paused;
         }
+        self.last_control_bits = control_bits_for_plan(&plan);
 
         if plan.move_x > 0.05 {
             self.facing_right = true;
@@ -417,6 +821,7 @@ impl GameDriver {
             let first = tick_index == 0;
             let aim_world = self.resolve_aim_world(plan.aim);
             let before_life = self.session.player.vitals.life;
+            let before_on_ground = self.session.player.body.on_ground;
             if first && plan.quick_heal {
                 let _ = self.perform_quick_heal(aim_world);
             }
@@ -424,28 +829,60 @@ impl GameDriver {
             if use_item {
                 let _ = self.session.use_selected_item(aim_world);
             }
+            let mine_target = session_input.mine_tile;
+            let place_target = session_input.place_tile;
+            let mined_tile_value = mine_target
+                .and_then(|pos| self.session.world.get(pos))
+                .and_then(|cell| cell.active)
+                .map_or(0, |tile| tile.get() as i16);
+            let placed_tile_value = place_target.map_or(0, |(_, tile)| tile.get() as i16);
             let summary = self.session.step(session_input);
             let after_life = self.session.player.vitals.life;
+            let player_pos = player_center(&self.session);
 
             self.tick_count = self.tick_count.wrapping_add(1);
             result.tiles_mined += summary.tiles_mined;
             result.tiles_placed += summary.tiles_placed;
 
             if summary.tiles_mined > 0 {
-                self.play_sound(DriverSound::TileMined);
+                if let Some(pos) = mine_target {
+                    self.record_live_tile_edit(0, pos.x, pos.y, mined_tile_value, 0);
+                }
+                let source = mine_target.map(tile_center_world).unwrap_or(aim_world);
+                self.trigger_sound(DriverSound::TileMined, Some(source));
             }
             if summary.tiles_placed > 0 {
-                self.play_sound(DriverSound::TilePlaced);
+                if let Some((pos, _)) = place_target {
+                    self.record_live_tile_edit(1, pos.x, pos.y, placed_tile_value, 0);
+                }
+                let source = place_target
+                    .map(|(pos, _)| tile_center_world(pos))
+                    .unwrap_or(aim_world);
+                self.trigger_sound(DriverSound::TilePlaced, Some(source));
             }
+            if first && plan.jump_pressed && before_on_ground && !self.session.player.body.on_ground
+            {
+                self.trigger_sound(DriverSound::Jump, Some(player_pos));
+            }
+            if summary.crafted.is_some() {
+                self.trigger_sound(DriverSound::Craft, Some(player_pos));
+            }
+            if self.session.player.body.wet && !self.prev_wet {
+                self.trigger_sound(DriverSound::Splash, Some(player_pos));
+            }
+            self.prev_wet = self.session.player.body.wet;
             if after_life < before_life {
-                self.play_sound(DriverSound::PlayerHurt);
+                self.trigger_sound(DriverSound::PlayerHurt, Some(player_pos));
             } else if after_life > before_life {
-                self.play_sound(DriverSound::PlayerHeal);
+                self.trigger_sound(DriverSound::PlayerHeal, Some(player_pos));
             }
 
+            self.maybe_queue_live_player_update(false);
             self.follow_camera(FIXED_DT);
         }
 
+        self.sync_boss_audio();
+        self.update_biome_music();
         self.sync_hud();
         self.mark_explored();
         result.tick_count = self.tick_count;
@@ -761,10 +1198,11 @@ impl GameDriver {
         } else {
             1.0
         };
-        self.camera.position = Vec2::new(
-            self.camera.position.x + (target.x - self.camera.position.x) * alpha,
-            self.camera.position.y + (target.y - self.camera.position.y) * alpha,
+        self.camera_base = Vec2::new(
+            self.camera_base.x + (target.x - self.camera_base.x) * alpha,
+            self.camera_base.y + (target.y - self.camera_base.y) * alpha,
         );
+        self.shake.tick();
         self.clamp_camera_to_world();
     }
 
@@ -774,22 +1212,161 @@ impl GameDriver {
         let world_h = self.session.world.height() as f32 * TILE_SIZE_F32;
         let half_w = (self.camera.viewport.width as f32 * 0.5) / zoom;
         let half_h = (self.camera.viewport.height as f32 * 0.5) / zoom;
-        self.camera.position = Vec2::new(
-            clamp_camera_axis(self.camera.position.x, world_w, half_w),
-            clamp_camera_axis(self.camera.position.y, world_h, half_h),
+        self.camera_base = Vec2::new(
+            clamp_camera_axis(self.camera_base.x, world_w, half_w),
+            clamp_camera_axis(self.camera_base.y, world_h, half_h),
         );
+        self.sync_camera_position();
+    }
+
+    fn sync_camera_position(&mut self) {
+        let offset = self.shake.offset();
+        self.camera.position =
+            Vec2::new(self.camera_base.x + offset.x, self.camera_base.y + offset.y);
+    }
+
+    fn detect_music_zone(&self) -> MusicZone {
+        if self
+            .session
+            .active_boss
+            .as_ref()
+            .is_some_and(|encounter| encounter.phase.is_alive())
+        {
+            return MusicZone::Boss;
+        }
+        let tile = world_to_tile(player_center(&self.session));
+        let depth = self.player_depth_zone(tile.y);
+        match depth {
+            DepthZone::Underworld => MusicZone::Underworld,
+            DepthZone::Cavern => MusicZone::Cavern,
+            DepthZone::Underground => MusicZone::Underground,
+            DepthZone::Surface | DepthZone::Space => {
+                if let Some(zone) = self.surface_biome_music_zone(tile) {
+                    return zone;
+                }
+                if self.session.events.day_time {
+                    MusicZone::OverworldDay
+                } else {
+                    MusicZone::OverworldNight
+                }
+            }
+        }
+    }
+
+    fn player_depth_zone(&self, tile_y: i32) -> DepthZone {
+        let session = &self.session;
+        let valid = session.surface_y > 0
+            && session.surface_y < session.rock_y
+            && session.rock_y < session.underworld_y;
+        if valid {
+            if tile_y >= session.underworld_y {
+                DepthZone::Underworld
+            } else if tile_y >= session.rock_y {
+                DepthZone::Cavern
+            } else if tile_y > session.surface_y {
+                DepthZone::Underground
+            } else {
+                DepthZone::Surface
+            }
+        } else {
+            DepthZone::from_y(tile_y, session.world.height())
+        }
+    }
+
+    fn surface_biome_music_zone(&self, center: IVec2) -> Option<MusicZone> {
+        let counts = scan_biomes(&self.session.world, center);
+        let flags = counts.flags;
+        if flags.contains(BiomeFlags::CORRUPTION) {
+            Some(MusicZone::Corruption)
+        } else if flags.contains(BiomeFlags::CRIMSON) {
+            Some(MusicZone::Crimson)
+        } else if flags.contains(BiomeFlags::HALLOW) {
+            Some(MusicZone::Hallow)
+        } else if flags.contains(BiomeFlags::JUNGLE) {
+            Some(MusicZone::Jungle)
+        } else if flags.contains(BiomeFlags::SNOW) {
+            Some(MusicZone::Snow)
+        } else if flags.contains(BiomeFlags::DESERT) {
+            Some(MusicZone::Desert)
+        } else if flags.contains(BiomeFlags::OCEAN) {
+            Some(MusicZone::Ocean)
+        } else {
+            None
+        }
+    }
+
+    fn sync_boss_audio(&mut self) {
+        let active = self
+            .session
+            .active_boss
+            .as_ref()
+            .is_some_and(|encounter| encounter.phase.is_alive());
+        if active && !self.prev_boss_active {
+            let source = self.session.active_boss.as_ref().and_then(|encounter| {
+                encounter
+                    .parts
+                    .iter()
+                    .find(|part| part.is_alive())
+                    .map(|part| part.position)
+            });
+            self.trigger_sound(DriverSound::BossRoar, source);
+        }
+        self.prev_boss_active = active;
+    }
+
+    fn record_live_tile_edit(&mut self, action: u8, x: i32, y: i32, value: i16, style: u8) {
+        if self.live_client.is_none() {
+            return;
+        }
+        self.live_pending_tile_edits.push(PendingTileEdit {
+            action,
+            x: i16::try_from(x).unwrap_or(0),
+            y: i16::try_from(y).unwrap_or(0),
+            value,
+            style,
+        });
+    }
+
+    fn maybe_queue_live_player_update(&mut self, force: bool) {
+        let Some(client) = self.live_client.as_ref() else {
+            return;
+        };
+        let due = !self.live_player_sent
+            || self
+                .tick_count
+                .saturating_sub(self.live_last_player_update_tick)
+                >= LIVE_PLAYER_UPDATE_INTERVAL_TICKS;
+        if !force && !due {
+            return;
+        }
+        let position = self.session.player.body.position;
+        let velocity = self.session.player.body.velocity;
+        let selected_item = self
+            .session
+            .player
+            .inventory
+            .selected_item()
+            .map_or(0, |stack| stack.item_id.get() as u8);
+        let packet = client
+            .build_player_update(position, velocity, selected_item, self.last_control_bits)
+            .unwrap_or_else(|| PacketMessage::PlayerUpdate {
+                player_id: client.state.players.first().map_or(0, |player| player.id),
+                control: self.last_control_bits,
+                misc: 4,
+                extra_flags: [0; 2],
+                selected_item,
+                position,
+                velocity: Some(velocity),
+                trailing: Vec::new(),
+            });
+        self.live_outgoing.push(packet);
+        self.live_player_sent = true;
+        self.live_last_player_update_tick = self.tick_count;
     }
 
     fn mark_explored(&mut self) {
         let tile = world_to_tile(player_center(&self.session));
         self.ui.map.mark_explored_radius(tile, 2);
-    }
-
-    fn play_sound(&mut self, event: DriverSound) {
-        let Some(clip) = self.sounds.clip(event) else {
-            return;
-        };
-        let _ = self.audio.play_sfx(clip, PlayParams::new());
     }
 }
 
@@ -808,6 +1385,36 @@ pub fn world_to_tile(position: Vec2) -> IVec2 {
         floor_to_i32(position.x / TILE_SIZE_F32),
         floor_to_i32(position.y / TILE_SIZE_F32),
     )
+}
+
+fn tile_center_world(tile: IVec2) -> Vec2 {
+    Vec2::new(
+        (tile.x as f32 + 0.5) * TILE_SIZE_F32,
+        (tile.y as f32 + 0.5) * TILE_SIZE_F32,
+    )
+}
+
+fn control_bits_for_plan(plan: &TickPlan) -> u8 {
+    let mut bits = 0u8;
+    if plan.move_x < -0.05 {
+        bits |= 1 << 0;
+    }
+    if plan.move_x > 0.05 {
+        bits |= 1 << 1;
+    }
+    if plan.jump_held {
+        bits |= 1 << 2;
+    }
+    if plan.down {
+        bits |= 1 << 3;
+    }
+    if plan.jump_pressed {
+        bits |= 1 << 4;
+    }
+    if plan.primary_held || plan.primary_just_pressed {
+        bits |= 1 << 5;
+    }
+    bits
 }
 
 fn floor_to_i32(value: f32) -> i32 {
@@ -1201,5 +1808,250 @@ mod tests {
         assert!(bar.max_health > 0);
         assert!(bar.health > 0);
         assert_eq!(bar.health, bar.max_health);
+    }
+
+    fn audible_clip() -> AudioClip {
+        AudioClip {
+            sample_rate: 44_100,
+            channels: 1,
+            samples: vec![6_000; 2_048],
+        }
+    }
+
+    #[test]
+    fn audio_bindings_trigger_mining_jump_and_hurt_pcm() {
+        let mut driver = GameDriver::with_viewport(test_session(), Rect::new(0, 0, 320, 240));
+        let sfx = driver.audio.register_clip(audible_clip());
+        let mut bindings = DriverAudioBindings::default();
+        bindings.set_sound(DriverSound::TileMined, Some(sfx));
+        bindings.set_sound(DriverSound::Jump, Some(sfx));
+        bindings.set_sound(DriverSound::PlayerHurt, Some(sfx));
+        driver.set_audio_bindings(bindings);
+
+        let target = IVec2::new(22, 30);
+        let target_world = Vec2::new(
+            target.x as f32 * TILE_SIZE_F32 + TILE_SIZE_F32 * 0.5,
+            target.y as f32 * TILE_SIZE_F32 + TILE_SIZE_F32 * 0.5,
+        );
+        let screen = driver.camera.world_to_screen(target_world);
+        let mine = RawDesktopInput {
+            primary_held: true,
+            primary_just_pressed: true,
+            cursor_screen: screen,
+            ..RawDesktopInput::default()
+        };
+        let result = driver.step_frame(FIXED_DT, FrameControl::Desktop(mine));
+        assert_eq!(result.tiles_mined, 1);
+        assert_eq!(driver.audio.active_voice_count(), 1);
+
+        let mut mined_pcm = [0i16; 64];
+        driver.mix_audio(&mut mined_pcm);
+        assert!(mined_pcm.iter().any(|&sample| sample != 0));
+
+        let voices_before_jump = driver.audio.active_voice_count();
+        let jump = RawDesktopInput {
+            jump_held: true,
+            jump_just_pressed: true,
+            ..RawDesktopInput::default()
+        };
+        driver.step_frame(FIXED_DT, FrameControl::Desktop(jump));
+        assert!(driver.audio.active_voice_count() > voices_before_jump);
+
+        let listener = player_center(&driver.session);
+        let voices_before_hurt = driver.audio.active_voice_count();
+        assert!(driver.trigger_sound(
+            DriverSound::PlayerHurt,
+            Some(Vec2::new(listener.x + 480.0, listener.y)),
+        ));
+        assert!(driver.audio.active_voice_count() > voices_before_hurt);
+
+        let mut panned_pcm = [0i16; 256];
+        driver.mix_audio(&mut panned_pcm);
+        assert!(panned_pcm.iter().any(|&sample| sample != 0));
+    }
+
+    #[test]
+    fn biome_music_crossfades_day_to_underworld_to_boss() {
+        let mut driver = GameDriver::with_viewport(test_session(), Rect::new(0, 0, 320, 240));
+        let clip = AudioClip {
+            sample_rate: 44_100,
+            channels: 1,
+            samples: vec![4_000; 512],
+        };
+        let day = driver.audio.register_clip(clip.clone());
+        let underworld = driver.audio.register_clip(clip.clone());
+        let boss = driver.audio.register_clip(clip.clone());
+        let night = driver.audio.register_clip(clip);
+        let mut bindings = DriverAudioBindings::default();
+        bindings.set_music(MusicZone::OverworldDay, Some(day));
+        bindings.set_music(MusicZone::OverworldNight, Some(night));
+        bindings.set_music(MusicZone::Underworld, Some(underworld));
+        bindings.set_music(MusicZone::Boss, Some(boss));
+        driver.set_audio_bindings(bindings);
+
+        // Above the configured surface threshold.
+        driver.session.player.body.position = Vec2::new(300.0, 8.0);
+        driver.update_biome_music();
+        assert_eq!(driver.current_music_zone(), Some(MusicZone::OverworldDay));
+        let mut pcm = vec![0i16; 4_096];
+        driver.mix_audio(&mut pcm);
+        assert!(pcm.iter().any(|&sample| sample != 0));
+
+        // Move below the underworld threshold.
+        let underworld_y = driver.session.underworld_y;
+        driver.session.player.body.position =
+            Vec2::new(300.0, (underworld_y as f32 + 1.0) * TILE_SIZE_F32);
+        driver.update_biome_music();
+        assert_eq!(driver.current_music_zone(), Some(MusicZone::Underworld));
+        driver.mix_audio(&mut pcm);
+        assert!(pcm.iter().any(|&sample| sample != 0));
+
+        // An active boss overrides every depth zone.
+        assert!(
+            driver
+                .session
+                .spawn_boss(tr_sim::bosses::BossKind::KingSlime)
+        );
+        driver.update_biome_music();
+        assert_eq!(driver.current_music_zone(), Some(MusicZone::Boss));
+        driver.mix_audio(&mut pcm);
+        assert!(pcm.iter().any(|&sample| sample != 0));
+
+        // Same zone does not restart the crossfade.
+        driver.update_biome_music();
+        assert_eq!(driver.current_music_zone(), Some(MusicZone::Boss));
+
+        // Clearing the boss and switching the clock selects nighttime music.
+        driver.session.active_boss = None;
+        driver.session.events.day_time = false;
+        driver.session.player.body.position = Vec2::new(300.0, 8.0);
+        driver.update_biome_music();
+        assert_eq!(driver.current_music_zone(), Some(MusicZone::OverworldNight));
+    }
+
+    #[test]
+    fn screen_shake_decays_to_exact_zero_and_scroll_clamps_zoom() {
+        let mut driver = GameDriver::with_viewport(test_session(), Rect::new(0, 0, 320, 240));
+        driver.add_screen_shake(10.0, 20);
+        assert!(driver.is_screen_shaking());
+        assert!((driver.screen_shake_intensity() - 10.0).abs() < 1e-4);
+        assert!(driver.screen_shake_offset().length_squared() > 0.0);
+        let before_intensity = driver.screen_shake_intensity();
+
+        driver.step_frame(FIXED_DT, idle_frame());
+        assert!(driver.screen_shake_intensity() < before_intensity);
+        assert!(driver.screen_shake_offset().length_squared() > 0.0);
+
+        for _ in 0..20 {
+            driver.step_frame(FIXED_DT, idle_frame());
+        }
+        assert!(!driver.is_screen_shaking());
+        assert_eq!(driver.screen_shake_intensity(), 0.0);
+        assert_eq!(driver.screen_shake_offset(), Vec2::ZERO);
+        let world_w = 80.0 * TILE_SIZE_F32;
+        let world_h = 40.0 * TILE_SIZE_F32;
+        assert!(driver.camera.position.x >= 160.0 - 1e-3);
+        assert!(driver.camera.position.x <= world_w - 160.0 + 1e-3);
+        assert!(driver.camera.position.y >= 120.0 - 1e-3);
+        assert!(driver.camera.position.y <= world_h - 120.0 + 1e-3);
+
+        assert_eq!(driver.camera.zoom, 1.0);
+        driver.step_frame(
+            0.0,
+            FrameControl::Desktop(RawDesktopInput {
+                scroll_delta: 2,
+                ..RawDesktopInput::default()
+            }),
+        );
+        assert!(driver.camera.zoom > 1.0);
+        driver.step_frame(
+            0.0,
+            FrameControl::Desktop(RawDesktopInput {
+                scroll_delta: 1_000,
+                ..RawDesktopInput::default()
+            }),
+        );
+        assert_eq!(driver.camera.zoom, MAX_CAMERA_ZOOM);
+        driver.step_frame(
+            0.0,
+            FrameControl::Desktop(RawDesktopInput {
+                scroll_delta: -1_000,
+                ..RawDesktopInput::default()
+            }),
+        );
+        assert_eq!(driver.camera.zoom, MIN_CAMERA_ZOOM);
+    }
+
+    #[test]
+    fn live_client_attachment_drains_throttled_player_and_tile_packets() {
+        use crate::live_client::{LiveClient, LiveClientConfig};
+
+        let mut driver = GameDriver::with_viewport(test_session(), Rect::new(0, 0, 320, 240));
+        let mut client = LiveClient::new(LiveClientConfig::default());
+        client
+            .apply_message(PacketMessage::SetUserSlot {
+                player_id: 7,
+                flags: 0,
+            })
+            .expect("handshake reply");
+        driver.attach_live_client(client);
+
+        let target = IVec2::new(22, 30);
+        let target_world = Vec2::new(
+            target.x as f32 * TILE_SIZE_F32 + TILE_SIZE_F32 * 0.5,
+            target.y as f32 * TILE_SIZE_F32 + TILE_SIZE_F32 * 0.5,
+        );
+        let screen = driver.camera.world_to_screen(target_world);
+        let mine = RawDesktopInput {
+            primary_held: true,
+            primary_just_pressed: true,
+            cursor_screen: screen,
+            ..RawDesktopInput::default()
+        };
+        let result = driver.step_frame(FIXED_DT, FrameControl::Desktop(mine));
+        assert_eq!(result.tiles_mined, 1);
+
+        let packets = driver.drain_outgoing_packets();
+        let mut saw_update = false;
+        let mut saw_tile_edit = false;
+        for packet in &packets {
+            match packet {
+                PacketMessage::PlayerUpdate {
+                    player_id,
+                    position,
+                    velocity,
+                    ..
+                } => {
+                    assert_eq!(*player_id, 7);
+                    assert_eq!(*position, driver.session.player.body.position);
+                    assert!(velocity.is_some());
+                    saw_update = true;
+                }
+                PacketMessage::TileManipulation {
+                    action: 0,
+                    x: 22,
+                    y: 30,
+                    ..
+                } => {
+                    saw_tile_edit = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_update);
+        assert!(saw_tile_edit);
+        assert!(!packets.is_empty());
+
+        // Immediate drain is throttled until enough ticks elapse.
+        assert!(driver.drain_outgoing_packets().is_empty());
+        for _ in 0..LIVE_PLAYER_UPDATE_INTERVAL_TICKS {
+            driver.step_frame(FIXED_DT, idle_frame());
+        }
+        let later = driver.drain_outgoing_packets();
+        assert!(
+            later
+                .iter()
+                .any(|packet| matches!(packet, PacketMessage::PlayerUpdate { player_id: 7, .. }))
+        );
     }
 }
