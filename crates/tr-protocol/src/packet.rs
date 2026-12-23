@@ -1,5 +1,8 @@
 //! Payload readers and writers keyed by [tr_core::MessageId] (1 through 166).
 
+mod section;
+pub use section::TileSection;
+
 use std::error::Error;
 use std::fmt;
 use std::str;
@@ -38,6 +41,10 @@ pub enum PacketError {
     NetworkTextTooManySubstitutions(usize),
     /// A string length could not be represented by a signed 32-bit length.
     StringTooLong(usize),
+    /// A tile section has invalid compression or bounds.
+    InvalidSection(&'static str),
+    /// The velocity flag and optional velocity disagree.
+    VelocityFlagMismatch,
     /// A fixed-layout message had unconsumed bytes at the end.
     TrailingBytes(usize),
 }
@@ -66,6 +73,8 @@ impl fmt::Display for PacketError {
             Self::StringTooLong(length) => {
                 write!(f, "string length {length} exceeds signed 32-bit range")
             }
+            Self::InvalidSection(reason) => write!(f, "invalid tile section: {reason}"),
+            Self::VelocityFlagMismatch => write!(f, "player velocity disagrees with flags"),
             Self::TrailingBytes(count) => write!(f, "{count} trailing payload bytes"),
         }
     }
@@ -533,80 +542,69 @@ pub enum PacketMessage {
     SetUserSlot {
         /// Assigned zero-based player index.
         player_id: u8,
+        /// Server options, preserved as a bit field.
+        flags: u8,
     },
-    /// Message 4: appearance and identity fields plus preserved trailing data.
+    /// Message 4: character identity, voice and appearance.
     PlayerInfo {
-        /// Player index.
         player_id: u8,
-        /// Skin variant index.
         skin_variant: u8,
-        /// Hair style index.
         hair: u8,
-        /// Character name.
+        voice_variant: u8,
+        voice_pitch: f32,
         name: String,
-        /// Hair dye item ID.
         hair_dye: u8,
-        /// Unparsed extension bytes preserved verbatim.
-        trailing: Vec<u8>,
+        /// Accessory and miscellaneous visibility bits.
+        visibility: [u8; 3],
+        /// RGB triples for hair, eyes, skin, shirt, undershirt, pants and shoes.
+        colors: [[u8; 3]; 7],
+        /// Difficulty and permanent character upgrades.
+        flags: [u8; 3],
     },
     /// Message 5: inventory slot contents.
     InventorySlot {
-        /// Player index.
         player_id: u8,
-        /// Inventory slot index.
-        slot: u8,
-        /// Item stack count.
+        slot: i16,
         stack: i16,
-        /// Item prefix ID.
         prefix: u8,
-        /// Item type ID.
         item_type: i16,
+        flags: u8,
     },
     /// Message 6: client requests world metadata.
     RequestWorldData,
     /// Message 7: world metadata plus preserved trailing bytes.
     WorldInfo {
-        /// World width in tiles.
-        width: i32,
-        /// World height in tiles.
-        height: i32,
-        /// World identifier.
+        time: i32,
+        time_flags: u8,
+        moon_phase: u8,
+        width: i16,
+        height: i16,
+        spawn_x: i16,
+        spawn_y: i16,
+        world_surface: i16,
+        rock_layer: i16,
         world_id: i32,
-        /// World display name.
         world_name: String,
-        /// Game mode byte (0 normal, 1 expert, 2 master, 3 journey).
         game_mode: u8,
-        /// Unparsed extension bytes preserved verbatim.
+        /// GUID, generator version and remaining world state.
         trailing: Vec<u8>,
     },
-    /// Message 8: client requests tile data.
-    RequestTileData,
-    /// Message 9: progress status text and optional maximum value.
+    /// Message 8: request initial tiles. (-1, -1) selects world spawn.
+    RequestTileData { x: i32, y: i32 },
+    /// Message 9: progress status text and maximum value.
     Status {
-        /// Progress maximum or status kind.
         status_max: i32,
-        /// Localized status text.
         text: NetworkText,
-        /// Unparsed extension bytes preserved verbatim.
-        trailing: Vec<u8>,
+        flags: u8,
     },
-    /// Message 10: tile section coordinates plus raw section body.
-    TileSection {
-        /// Starting tile X coordinate.
-        start_x: i32,
-        /// Starting tile Y coordinate.
-        start_y: i32,
-        /// Section header flags and encoded tile data.
-        data: Vec<u8>,
-    },
-    /// Message 11: section tile frame coordinates plus raw frame body.
+    /// Message 10: raw DEFLATE stream with the section bounds inside it.
+    TileSection(TileSection),
+    /// Message 11: framing rectangle in section coordinates.
     SectionTileFrame {
-        /// Starting tile X coordinate.
-        start_x: i32,
-        /// Starting tile Y coordinate.
-        start_y: i32,
-        /// Encoded frame data.
-        data: Vec<u8>,
+        start_x: i16,
+        start_y: i16,
+        end_x: i16,
+        end_y: i16,
     },
     /// Message 12: spawn a player at a tile coordinate.
     SpawnPlayer {
@@ -627,10 +625,13 @@ pub enum PacketMessage {
         control: u8,
         /// Miscellaneous state bit flags.
         misc: u8,
+        /// Two more bytes of control and state flags.
+        extra_flags: [u8; 2],
+        selected_item: u8,
         /// Position in world pixels.
         position: Vec2,
-        /// Velocity in pixels per tick.
-        velocity: Vec2,
+        /// Present when bit 2 of misc is set.
+        velocity: Option<Vec2>,
         /// Conditional or unparsed extension bytes preserved verbatim.
         trailing: Vec<u8>,
     },
@@ -726,6 +727,15 @@ pub enum PacketMessage {
         /// Unparsed extension bytes preserved verbatim.
         trailing: Vec<u8>,
     },
+    /// Message 32: one chest slot. Unlike player inventory, the slot
+    /// number is a single byte and there is no final flags byte.
+    ChestItem {
+        chest: i16,
+        slot: u8,
+        stack: i16,
+        prefix: u8,
+        item_type: i16,
+    },
     /// Message 42: player mana values.
     PlayerMana {
         /// Player index.
@@ -746,6 +756,8 @@ pub enum PacketMessage {
         /// Module-specific bytes.
         data: Vec<u8>,
     },
+    /// Message 155: number of slots in a chest delivered with a section.
+    ChestSize { chest: i16, slots: i16 },
     /// Any message ID without a typed codec in this crate.
     Raw {
         /// Validated message ID.
@@ -770,9 +782,9 @@ impl PacketMessage {
             Self::InventorySlot { .. } => message_id(5),
             Self::RequestWorldData => message_id(6),
             Self::WorldInfo { .. } => message_id(7),
-            Self::RequestTileData => message_id(8),
+            Self::RequestTileData { .. } => message_id(8),
             Self::Status { .. } => message_id(9),
-            Self::TileSection { .. } => message_id(10),
+            Self::TileSection(_) => message_id(10),
             Self::SectionTileFrame { .. } => message_id(11),
             Self::SpawnPlayer { .. } => message_id(12),
             Self::PlayerUpdate { .. } => message_id(13),
@@ -784,9 +796,11 @@ impl PacketMessage {
             Self::ItemDrop { .. } => message_id(21),
             Self::ItemOwner { .. } => message_id(22),
             Self::NpcStrike { .. } => message_id(28),
+            Self::ChestItem { .. } => message_id(32),
             Self::PlayerMana { .. } => message_id(42),
             Self::CompleteConnectionAndSpawn => message_id(49),
             Self::NetModule { .. } => message_id(82),
+            Self::ChestSize { .. } => message_id(155),
             Self::Raw { id, .. } => *id,
         }
     }
@@ -801,23 +815,29 @@ impl PacketMessage {
             Self::Disconnect { reason } => {
                 writer.write_network_text(reason)?;
             }
-            Self::SetUserSlot { player_id } => {
+            Self::SetUserSlot { player_id, flags } => {
                 writer.write_u8(*player_id);
+                writer.write_u8(*flags);
             }
             Self::PlayerInfo {
                 player_id,
                 skin_variant,
                 hair,
+                voice_variant,
+                voice_pitch,
                 name,
                 hair_dye,
-                trailing,
+                visibility,
+                colors,
+                flags,
             } => {
-                writer.write_u8(*player_id);
-                writer.write_u8(*skin_variant);
-                writer.write_u8(*hair);
+                writer.write_bytes(&[*player_id, *skin_variant, *hair, *voice_variant]);
+                writer.write_f32(*voice_pitch);
                 writer.write_string(name)?;
                 writer.write_u8(*hair_dye);
-                writer.write_bytes(trailing);
+                writer.write_bytes(visibility);
+                writer.write_bytes(colors.as_flattened());
+                writer.write_bytes(flags);
             }
             Self::InventorySlot {
                 player_id,
@@ -825,56 +845,65 @@ impl PacketMessage {
                 stack,
                 prefix,
                 item_type,
+                flags,
             } => {
                 writer.write_u8(*player_id);
-                writer.write_u8(*slot);
+                writer.write_i16(*slot);
                 writer.write_i16(*stack);
                 writer.write_u8(*prefix);
                 writer.write_i16(*item_type);
+                writer.write_u8(*flags);
             }
             Self::RequestWorldData => {}
             Self::WorldInfo {
+                time,
+                time_flags,
+                moon_phase,
                 width,
                 height,
+                spawn_x,
+                spawn_y,
+                world_surface,
+                rock_layer,
                 world_id,
                 world_name,
                 game_mode,
                 trailing,
             } => {
-                writer.write_i32(*width);
-                writer.write_i32(*height);
+                writer.write_i32(*time);
+                writer.write_u8(*time_flags);
+                writer.write_u8(*moon_phase);
+                for value in [width, height, spawn_x, spawn_y, world_surface, rock_layer] {
+                    writer.write_i16(*value);
+                }
                 writer.write_i32(*world_id);
                 writer.write_string(world_name)?;
                 writer.write_u8(*game_mode);
                 writer.write_bytes(trailing);
             }
-            Self::RequestTileData => {}
+            Self::RequestTileData { x, y } => {
+                writer.write_i32(*x);
+                writer.write_i32(*y);
+            }
             Self::Status {
                 status_max,
                 text,
-                trailing,
+                flags,
             } => {
                 writer.write_i32(*status_max);
                 writer.write_network_text(text)?;
-                writer.write_bytes(trailing);
+                writer.write_u8(*flags);
             }
-            Self::TileSection {
-                start_x,
-                start_y,
-                data,
-            } => {
-                writer.write_i32(*start_x);
-                writer.write_i32(*start_y);
-                writer.write_bytes(data);
-            }
+            Self::TileSection(section) => writer.write_bytes(section.compressed()),
             Self::SectionTileFrame {
                 start_x,
                 start_y,
-                data,
+                end_x,
+                end_y,
             } => {
-                writer.write_i32(*start_x);
-                writer.write_i32(*start_y);
-                writer.write_bytes(data);
+                for coord in [start_x, start_y, end_x, end_y] {
+                    writer.write_i16(*coord);
+                }
             }
             Self::SpawnPlayer {
                 player_id,
@@ -891,6 +920,8 @@ impl PacketMessage {
                 player_id,
                 control,
                 misc,
+                extra_flags,
+                selected_item,
                 position,
                 velocity,
                 trailing,
@@ -898,8 +929,15 @@ impl PacketMessage {
                 writer.write_u8(*player_id);
                 writer.write_u8(*control);
                 writer.write_u8(*misc);
+                writer.write_bytes(extra_flags);
+                writer.write_u8(*selected_item);
                 writer.write_vec2(*position);
-                writer.write_vec2(*velocity);
+                if (*misc & 4 != 0) != velocity.is_some() {
+                    return Err(PacketError::VelocityFlagMismatch);
+                }
+                if let Some(v) = velocity {
+                    writer.write_vec2(*v);
+                }
                 writer.write_bytes(trailing);
             }
             Self::PlayerActive { player_id, active } => {
@@ -988,6 +1026,19 @@ impl PacketMessage {
                 writer.write_bool(*crit);
                 writer.write_bytes(trailing);
             }
+            Self::ChestItem {
+                chest,
+                slot,
+                stack,
+                prefix,
+                item_type,
+            } => {
+                writer.write_i16(*chest);
+                writer.write_u8(*slot);
+                writer.write_i16(*stack);
+                writer.write_u8(*prefix);
+                writer.write_i16(*item_type);
+            }
             Self::PlayerMana {
                 player_id,
                 mana,
@@ -1003,6 +1054,10 @@ impl PacketMessage {
             Self::NetModule { module_id, data } => {
                 writer.write_u16(*module_id);
                 writer.write_bytes(data);
+            }
+            Self::ChestSize { chest, slots } => {
+                writer.write_i16(*chest);
+                writer.write_i16(*slots);
             }
             Self::Raw { payload, .. } => {
                 writer.write_bytes(payload);
@@ -1027,31 +1082,45 @@ impl PacketMessage {
             }
             3 => {
                 let player_id = reader.read_u8()?;
+                let flags = reader.read_u8()?;
                 reader.finish()?;
-                Self::SetUserSlot { player_id }
+                Self::SetUserSlot { player_id, flags }
             }
             4 => {
                 let player_id = reader.read_u8()?;
                 let skin_variant = reader.read_u8()?;
                 let hair = reader.read_u8()?;
+                let voice_variant = reader.read_u8()?;
+                let voice_pitch = reader.read_f32()?;
                 let name = reader.read_string()?;
                 let hair_dye = reader.read_u8()?;
-                let trailing = reader.read_remaining().to_vec();
+                let visibility = reader.read_array()?;
+                let mut colors = [[0; 3]; 7];
+                for color in &mut colors {
+                    *color = reader.read_array()?;
+                }
+                let flags = reader.read_array()?;
+                reader.finish()?;
                 Self::PlayerInfo {
                     player_id,
                     skin_variant,
                     hair,
+                    voice_variant,
+                    voice_pitch,
                     name,
                     hair_dye,
-                    trailing,
+                    visibility,
+                    colors,
+                    flags,
                 }
             }
             5 => {
                 let player_id = reader.read_u8()?;
-                let slot = reader.read_u8()?;
+                let slot = reader.read_i16()?;
                 let stack = reader.read_i16()?;
                 let prefix = reader.read_u8()?;
                 let item_type = reader.read_i16()?;
+                let flags = reader.read_u8()?;
                 reader.finish()?;
                 Self::InventorySlot {
                     player_id,
@@ -1059,60 +1128,57 @@ impl PacketMessage {
                     stack,
                     prefix,
                     item_type,
+                    flags,
                 }
             }
             6 => {
                 reader.finish()?;
                 Self::RequestWorldData
             }
-            7 => {
-                let width = reader.read_i32()?;
-                let height = reader.read_i32()?;
-                let world_id = reader.read_i32()?;
-                let world_name = reader.read_string()?;
-                let game_mode = reader.read_u8()?;
-                let trailing = reader.read_remaining().to_vec();
-                Self::WorldInfo {
-                    width,
-                    height,
-                    world_id,
-                    world_name,
-                    game_mode,
-                    trailing,
-                }
-            }
+            7 => Self::WorldInfo {
+                time: reader.read_i32()?,
+                time_flags: reader.read_u8()?,
+                moon_phase: reader.read_u8()?,
+                width: reader.read_i16()?,
+                height: reader.read_i16()?,
+                spawn_x: reader.read_i16()?,
+                spawn_y: reader.read_i16()?,
+                world_surface: reader.read_i16()?,
+                rock_layer: reader.read_i16()?,
+                world_id: reader.read_i32()?,
+                world_name: reader.read_string()?,
+                game_mode: reader.read_u8()?,
+                trailing: reader.read_remaining().to_vec(),
+            },
             8 => {
+                let x = reader.read_i32()?;
+                let y = reader.read_i32()?;
                 reader.finish()?;
-                Self::RequestTileData
+                Self::RequestTileData { x, y }
             }
             9 => {
                 let status_max = reader.read_i32()?;
                 let text = reader.read_network_text()?;
-                let trailing = reader.read_remaining().to_vec();
+                let flags = reader.read_u8()?;
+                reader.finish()?;
                 Self::Status {
                     status_max,
                     text,
-                    trailing,
+                    flags,
                 }
             }
-            10 => {
-                let start_x = reader.read_i32()?;
-                let start_y = reader.read_i32()?;
-                let data = reader.read_remaining().to_vec();
-                Self::TileSection {
-                    start_x,
-                    start_y,
-                    data,
-                }
-            }
+            10 => Self::TileSection(TileSection::decode(packet.payload)?),
             11 => {
-                let start_x = reader.read_i32()?;
-                let start_y = reader.read_i32()?;
-                let data = reader.read_remaining().to_vec();
+                let start_x = reader.read_i16()?;
+                let start_y = reader.read_i16()?;
+                let end_x = reader.read_i16()?;
+                let end_y = reader.read_i16()?;
+                reader.finish()?;
                 Self::SectionTileFrame {
                     start_x,
                     start_y,
-                    data,
+                    end_x,
+                    end_y,
                 }
             }
             12 => {
@@ -1131,13 +1197,21 @@ impl PacketMessage {
                 let player_id = reader.read_u8()?;
                 let control = reader.read_u8()?;
                 let misc = reader.read_u8()?;
+                let extra_flags = reader.read_array()?;
+                let selected_item = reader.read_u8()?;
                 let position = reader.read_vec2()?;
-                let velocity = reader.read_vec2()?;
+                let velocity = if misc & 4 != 0 {
+                    Some(reader.read_vec2()?)
+                } else {
+                    None
+                };
                 let trailing = reader.read_remaining().to_vec();
                 Self::PlayerUpdate {
                     player_id,
                     control,
                     misc,
+                    extra_flags,
+                    selected_item,
                     position,
                     velocity,
                     trailing,
@@ -1240,6 +1314,21 @@ impl PacketMessage {
                     trailing,
                 }
             }
+            32 => {
+                let chest = reader.read_i16()?;
+                let slot = reader.read_u8()?;
+                let stack = reader.read_i16()?;
+                let prefix = reader.read_u8()?;
+                let item_type = reader.read_i16()?;
+                reader.finish()?;
+                Self::ChestItem {
+                    chest,
+                    slot,
+                    stack,
+                    prefix,
+                    item_type,
+                }
+            }
             42 => {
                 let player_id = reader.read_u8()?;
                 let mana = reader.read_i16()?;
@@ -1260,6 +1349,12 @@ impl PacketMessage {
                 let module_id = reader.read_u16()?;
                 let data = reader.read_remaining().to_vec();
                 Self::NetModule { module_id, data }
+            }
+            155 => {
+                let chest = reader.read_i16()?;
+                let slots = reader.read_i16()?;
+                reader.finish()?;
+                Self::ChestSize { chest, slots }
             }
             _ => Self::Raw {
                 id: packet.id,
@@ -1298,14 +1393,21 @@ mod tests {
             PacketMessage::Disconnect {
                 reason: sample_network_text(),
             },
-            PacketMessage::SetUserSlot { player_id: 3 },
+            PacketMessage::SetUserSlot {
+                player_id: 3,
+                flags: 1,
+            },
             PacketMessage::PlayerInfo {
                 player_id: 1,
                 skin_variant: 4,
                 hair: 2,
                 name: "A traveler".to_owned(),
                 hair_dye: 9,
-                trailing: vec![0xaa, 0xbb, 0xcc],
+                voice_variant: 2,
+                voice_pitch: 0.5,
+                visibility: [1, 2, 3],
+                colors: [[1, 2, 3]; 7],
+                flags: [0xaa, 0xbb, 0xcc],
             },
             PacketMessage::InventorySlot {
                 player_id: 2,
@@ -1313,9 +1415,17 @@ mod tests {
                 stack: 999,
                 prefix: 7,
                 item_type: 4956,
+                flags: 1,
             },
             PacketMessage::RequestWorldData,
             PacketMessage::WorldInfo {
+                time: 1200,
+                time_flags: 3,
+                moon_phase: 7,
+                spawn_x: 4112,
+                spawn_y: 305,
+                world_surface: 400,
+                rock_layer: 610,
                 width: 8400,
                 height: 2400,
                 world_id: 123_456,
@@ -1323,21 +1433,21 @@ mod tests {
                 game_mode: 3,
                 trailing: vec![1, 2, 3, 4, 5],
             },
-            PacketMessage::RequestTileData,
+            PacketMessage::RequestTileData { x: -1, y: -1 },
             PacketMessage::Status {
                 status_max: 100,
                 text: sample_network_text(),
-                trailing: vec![9],
+                flags: 9,
             },
-            PacketMessage::TileSection {
-                start_x: 400,
-                start_y: 150,
-                data: vec![0x10, 0x20, 0x30, 0x40],
-            },
+            PacketMessage::TileSection(
+                TileSection::decode(&[1, 13, 0, 242, 255, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0])
+                    .unwrap(),
+            ),
             PacketMessage::SectionTileFrame {
-                start_x: 200,
+                start_x: 2,
                 start_y: 0,
-                data: vec![0xde, 0xad, 0xbe, 0xef],
+                end_x: 6,
+                end_y: 4,
             },
             PacketMessage::SpawnPlayer {
                 player_id: 5,
@@ -1348,9 +1458,11 @@ mod tests {
             PacketMessage::PlayerUpdate {
                 player_id: 1,
                 control: 0b1010_0101,
-                misc: 0b0000_0011,
+                misc: 0b0000_0111,
+                extra_flags: [0, 128],
+                selected_item: 3,
                 position: Vec2::new(1234.5, -678.25),
-                velocity: Vec2::new(0.5, -12.75),
+                velocity: Some(Vec2::new(0.5, -12.75)),
                 trailing: vec![0x00, 0xff],
             },
             PacketMessage::PlayerActive {
@@ -1403,6 +1515,13 @@ mod tests {
                 crit: true,
                 trailing: vec![0x99],
             },
+            PacketMessage::ChestItem {
+                chest: 340,
+                slot: 13,
+                stack: 1000,
+                prefix: 20,
+                item_type: 442,
+            },
             PacketMessage::PlayerMana {
                 player_id: 6,
                 mana: 20,
@@ -1413,6 +1532,10 @@ mod tests {
             PacketMessage::NetModule {
                 module_id: 42,
                 data: vec![0xfe, 0xed, 0xfa, 0xce],
+            },
+            PacketMessage::ChestSize {
+                chest: 340,
+                slots: 40,
             },
         ]
     }
@@ -1443,7 +1566,7 @@ mod tests {
     #[test]
     fn round_trips_every_typed_packet() {
         let messages = sample_messages();
-        assert_eq!(messages.len(), 24);
+        assert_eq!(messages.len(), 26);
         for message in &messages {
             let decoded = round_trip(message);
             assert_eq!(
@@ -1479,9 +1602,11 @@ mod tests {
             (21, 18),
             (22, 19),
             (28, 20),
-            (42, 21),
-            (49, 22),
-            (82, 23),
+            (32, 21),
+            (42, 22),
+            (49, 23),
+            (82, 24),
+            (155, 25),
         ];
         let messages = sample_messages();
         for (raw, index) in expected {
@@ -1492,7 +1617,8 @@ mod tests {
     #[test]
     fn decodes_untyped_ids_as_raw_fallback() {
         let typed = [
-            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 28, 42, 49, 82,
+            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 28, 32, 42,
+            49, 82, 155,
         ];
         let mut raw_count = 0usize;
         for raw in 1..=MESSAGE_COUNT as u8 {
@@ -1790,9 +1916,10 @@ mod tests {
         let cases: &[(u8, &[u8])] = &[
             (1, &[]),
             (2, &[]),
-            (3, &[]),
+            (3, &[1]),
             (4, &[1, 2]),
-            (5, &[1, 2, 3]),
+            (5, &[0; 8]),
+            (8, &[0; 7]),
             (7, &[0, 0, 0, 0]),
             (9, &[0, 0, 0, 0]),
             (10, &[0, 0, 0, 0]),
@@ -1823,10 +1950,11 @@ mod tests {
 
         let trailing_cases: &[(u8, &[u8])] = &[
             (1, &[0, 1]),
-            (3, &[1, 2]),
-            (5, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            (3, &[1, 2, 3]),
+            (5, &[0; 10]),
             (6, &[0]),
-            (8, &[0]),
+            (8, &[0; 9]),
+            (11, &[0; 9]),
             (14, &[1, 1, 2]),
             (19, &[1, 2, 3, 4, 5, 6, 7]),
             (22, &[1, 2, 3, 4]),
@@ -1860,30 +1988,45 @@ mod tests {
     fn fixed_packet_layouts_match_expected_bytes() {
         let inventory = PacketMessage::InventorySlot {
             player_id: 1,
-            slot: 2,
+            slot: 0x0102,
             stack: 0x1234,
             prefix: 5,
             item_type: 0x0102,
+            flags: 1,
         };
         assert_eq!(
             inventory.encode().unwrap(),
-            [1, 2, 0x34, 0x12, 5, 0x02, 0x01]
+            [1, 2, 1, 0x34, 0x12, 5, 0x02, 0x01, 1]
         );
 
         let world = PacketMessage::WorldInfo {
+            time: 0x1234,
+            time_flags: 5,
+            moon_phase: 6,
             width: 4200,
             height: 1200,
+            spawn_x: 1000,
+            spawn_y: 256,
+            world_surface: 300,
+            rock_layer: 500,
             world_id: 99,
             world_name: "W".to_owned(),
             game_mode: 2,
             trailing: vec![0xAA, 0xBB],
         };
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&4200i32.to_le_bytes());
-        expected.extend_from_slice(&1200i32.to_le_bytes());
-        expected.extend_from_slice(&99i32.to_le_bytes());
-        expected.extend_from_slice(&[1, b'W', 2, 0xAA, 0xBB]);
+        let expected = [
+            0x34, 0x12, 0, 0, 5, 6, 0x68, 0x10, 0xb0, 4, 0xe8, 3, 0, 1, 0x2c, 1, 0xf4, 1, 99, 0, 0,
+            0, 1, b'W', 2, 0xAA, 0xBB,
+        ];
         assert_eq!(world.encode().unwrap(), expected);
+        assert_eq!(
+            PacketMessage::decode(Packet {
+                id: id(7),
+                payload: &expected
+            })
+            .unwrap(),
+            world
+        );
 
         let active = PacketMessage::PlayerActive {
             player_id: 4,
@@ -1904,6 +2047,148 @@ mod tests {
             data: vec![9, 8],
         };
         assert_eq!(module.encode().unwrap(), [0x34, 0x12, 9, 8]);
+    }
+
+    #[test]
+    fn handshake_fields_have_release_329_offsets() {
+        let player = PacketMessage::PlayerInfo {
+            player_id: 8,
+            skin_variant: 3,
+            hair: 19,
+            voice_variant: 1,
+            voice_pitch: -0.25,
+            name: "é".into(),
+            hair_dye: 5,
+            visibility: [6, 7, 8],
+            colors: std::array::from_fn(|i| [i as u8, 80, 100]),
+            flags: [9, 10, 11],
+        };
+        let expected = [
+            8, 3, 19, 1, 0, 0, 128, 190, 2, 0xc3, 0xa9, 5, 6, 7, 8, 0, 80, 100, 1, 80, 100, 2, 80,
+            100, 3, 80, 100, 4, 80, 100, 5, 80, 100, 6, 80, 100, 9, 10, 11,
+        ];
+        assert_eq!(player.encode().unwrap(), expected);
+        for len in 0..expected.len() {
+            assert!(
+                PacketMessage::decode(Packet {
+                    id: id(4),
+                    payload: &expected[..len]
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(
+            PacketMessage::decode(Packet {
+                id: id(4),
+                payload: &expected
+            })
+            .unwrap(),
+            player
+        );
+        assert_eq!(
+            PacketMessage::SetUserSlot {
+                player_id: 8,
+                flags: 3
+            }
+            .encode()
+            .unwrap(),
+            [8, 3]
+        );
+        assert_eq!(
+            PacketMessage::RequestTileData { x: -1, y: 500 }
+                .encode()
+                .unwrap(),
+            [255, 255, 255, 255, 244, 1, 0, 0]
+        );
+        assert_eq!(
+            PacketMessage::Status {
+                status_max: 12,
+                text: "ok".into(),
+                flags: 1
+            }
+            .encode()
+            .unwrap(),
+            [12, 0, 0, 0, 0, 2, b'o', b'k', 1]
+        );
+        assert_eq!(
+            PacketMessage::SectionTileFrame {
+                start_x: 2,
+                start_y: 3,
+                end_x: 4,
+                end_y: 5
+            }
+            .encode()
+            .unwrap(),
+            [2, 0, 3, 0, 4, 0, 5, 0]
+        );
+    }
+
+    #[test]
+    fn chest_packets_use_distinct_slot_and_stack_widths() {
+        let item = PacketMessage::ChestItem {
+            chest: 0x123,
+            slot: 6,
+            stack: 258,
+            prefix: 7,
+            item_type: 0x456,
+        };
+        assert_eq!(item.encode().unwrap(), [0x23, 1, 6, 2, 1, 7, 0x56, 4]);
+        let size = PacketMessage::ChestSize {
+            chest: 0x123,
+            slots: 40,
+        };
+        assert_eq!(size.encode().unwrap(), [0x23, 1, 40, 0]);
+        for msg in [item, size] {
+            let mut bytes = msg.encode().unwrap();
+            let id = msg.id();
+            assert!(
+                PacketMessage::decode(Packet {
+                    id,
+                    payload: &bytes[1..]
+                })
+                .is_err()
+            );
+            bytes.push(0);
+            assert_eq!(
+                PacketMessage::decode(Packet {
+                    id,
+                    payload: &bytes
+                }),
+                Err(PacketError::TrailingBytes(1))
+            );
+        }
+    }
+
+    #[test]
+    fn player_update_velocity_depends_on_second_flag_byte() {
+        let mut bytes = [1, 64, 16, 0, 128, 2, 0, 0, 128, 63, 0, 0, 0, 64];
+        let mut update = PacketMessage::decode(Packet {
+            id: id(13),
+            payload: &bytes,
+        })
+        .unwrap();
+        assert_eq!(update.encode().unwrap(), bytes);
+        let PacketMessage::PlayerUpdate {
+            position,
+            velocity,
+            misc,
+            ..
+        } = &mut update
+        else {
+            panic!()
+        };
+        assert_eq!(*position, Vec2::new(1.0, 2.0));
+        assert_eq!(*velocity, None);
+        *misc |= 4;
+        bytes[2] |= 4;
+        assert_eq!(update.encode(), Err(PacketError::VelocityFlagMismatch));
+        assert!(
+            PacketMessage::decode(Packet {
+                id: id(13),
+                payload: &bytes
+            })
+            .is_err()
+        );
     }
 
     #[test]

@@ -34,18 +34,25 @@ fn roundtrip(input: PathBuf, output: Option<PathBuf>) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    match (args.next(), args.next(), args.next(), args.next()) {
+    let result = match (args.next(), args.next(), args.next(), args.next()) {
         (Some(cmd), Some(input), output, None) if cmd == "format-roundtrip" => {
-            match roundtrip(input.into(), output.map(PathBuf::from)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("tr-harness: {e}");
-                    ExitCode::FAILURE
-                }
-            }
+            roundtrip(input.into(), output.map(PathBuf::from))
         }
+        (Some(cmd), Some(endpoint), None, None) if cmd == "protocol-probe" => endpoint
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid server address"))
+            .and_then(tr_harness::protocol::probe),
         _ => {
-            eprintln!("Usage: tr-harness format-roundtrip <wld_path> [out_path]");
+            eprintln!(
+                "Usage: tr-harness format-roundtrip <wld_path> [out_path]\n       tr-harness protocol-probe <host:port>"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("tr-harness: {e}");
             ExitCode::FAILURE
         }
     }
