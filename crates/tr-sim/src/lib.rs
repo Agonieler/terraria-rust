@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod ai_styles;
 pub mod bosses;
 pub mod catalog;
 pub mod combat;
@@ -22,6 +23,8 @@ pub mod projectile;
 pub mod recipes;
 pub mod session;
 pub mod shimmer;
+pub mod structures;
 pub mod tiles;
+pub mod town;
 pub mod wiring;
 pub mod worldgen;
