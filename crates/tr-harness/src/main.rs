@@ -38,13 +38,19 @@ fn main() -> ExitCode {
         (Some(cmd), Some(input), output, None) if cmd == "format-roundtrip" => {
             roundtrip(input.into(), output.map(PathBuf::from))
         }
+        (Some(cmd), Some(input), None, None) if cmd == "verify-catalog" => fs::read(input)
+            .and_then(|bytes| {
+                let report = tr_harness::sim::verify_catalog(&bytes)?;
+                print!("{report}");
+                Ok(())
+            }),
         (Some(cmd), Some(endpoint), None, None) if cmd == "protocol-probe" => endpoint
             .to_str()
             .ok_or_else(|| io::Error::other("invalid server address"))
             .and_then(tr_harness::protocol::probe),
         _ => {
             eprintln!(
-                "Usage: tr-harness format-roundtrip <wld_path> [out_path]\n       tr-harness protocol-probe <host:port>"
+                "Usage: tr-harness format-roundtrip <wld_path> [out_path]\n       tr-harness protocol-probe <host:port>\n       tr-harness verify-catalog <trcat_path>"
             );
             return ExitCode::FAILURE;
         }
