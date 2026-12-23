@@ -1,8 +1,8 @@
-//! Thin application composition root shared by desktop and Android arm64.
-//!
-//! The shell will own startup, platform I/O, and adapters between assets, saves,
-//! network frames, simulation, UI, and rendering. The cdylib target reserves
-//! the Android library boundary. Platform entry points are still pending.
+//! Shared desktop and Android shell for headless world previews.
+
+pub mod renderer;
+pub mod texture_cache;
+pub mod world_bridge;
 
 /// Boundary types shared by the desktop and mobile adapters.
 pub mod platform {
