@@ -1,5 +1,6 @@
 //! Shared desktop and Android shell for headless world previews.
 
+pub mod audio;
 pub mod live_client;
 pub mod renderer;
 pub mod texture_cache;
