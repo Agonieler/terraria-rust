@@ -1,10 +1,10 @@
-//! Renderer boundary for desktop and Android arm64. The planned wgpu backend
-//! will target Vulkan on Android. It accepts prepared resources and frame data
-//! from the app. No GPU backend or shader compiler is linked yet.
+//! Renderer boundary for desktop and Android arm64, with optional wgpu presentation.
 
 pub mod atlas;
 pub mod background;
 pub mod batch;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod lighting;
 pub mod software;
 

@@ -31,14 +31,15 @@ implementation and focused tests within the assigned paths.
 
 ## Dependency policy
 
-The following are the only allowed direct workspace dependencies. This also
+The following are the only allowed direct dependencies. This also
 covers optional, target-specific, build, and dev dependencies.
 
 | Crate under `crates/` | Permitted direct dependencies |
 | --- | --- |
 | `tr-core` | None |
-| `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-render`, `tr-ui` | `tr-core` only |
-| `tr-app` | `tr-core` and all six crates in the preceding row |
+| `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-ui` | `tr-core` only |
+| `tr-render` | `tr-core`, optional `wgpu` under `gpu` |
+| `tr-app` | `tr-core`, `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-render`, `tr-ui`. Optional under `gpu` are `wgpu`, `winit`, `pollster` and Android-only `android-activity` |
 | `tr-prepare` | `tr-core`, `tr-assets` |
 | `tr-harness` | `tr-core`, `tr-format`, `tr-protocol`, `tr-sim` |
 
@@ -48,7 +49,9 @@ covers optional, target-specific, build, and dev dependencies.
 - Put adapters in the consuming application or tool. Keep the graph acyclic.
   The architecture owner reviews new dependencies and updates manifests,
   `Cargo.lock`, this table, and `tools/check_boundaries.py` together as needed.
-  Defer wgpu and platform dependencies until their backends are implemented.
+  Default builds must resolve only workspace crates. Enable `tr-render/gpu`
+  from `tr-app/gpu`. Only the exported Android `android_main` function may
+  allow the Rust 2024 unsafe attribute for `no_mangle`.
 
 ## Clean-room boundary
 
@@ -80,5 +83,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 For platform changes also run `cargo check -p tr-app --lib --target aarch64-linux-android`.
+For GPU changes test both `tr-render` and `tr-app` with `--features gpu`, run
+Clippy on both with that feature and repeat the Android check with it enabled.
 For parity claims include the release, fixture identity, input or seed, and
 comparison result per [the roadmap](docs/roadmap.md).

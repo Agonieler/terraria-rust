@@ -1,4 +1,4 @@
-//! Desktop entry point for headless save and live server previews.
+//! Desktop entry point for headless previews and optional GPU play.
 
 use std::ffi::OsString;
 use std::fs;
@@ -19,7 +19,8 @@ use tr_render::{Camera2D, TILE_SIZE_PX, software::encode_png};
 use tr_sim::catalog::GameCatalog;
 use tr_sim::tiles::{WorldTiles, coating};
 
-const USAGE: &str = "tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]
+const USAGE: &str = "tr-app play --content-dir <Content> [--world <wld>] [--catalog <trcat>] [--recipes <trrec>] [--width 1280] [--height 720] [--zoom 2.0] (requires --features gpu)
+tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]
 tr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]
 tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <trcat>] [--recipes <trrec>] [--ticks 30] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
@@ -454,12 +455,9 @@ impl Options {
 mod demo {
     use super::*;
     use std::path::Path;
-    use tr_app::entity_renderer::{
-        DroppedItemVisual, EntityScene, NpcVisual, PlayerVisual, VanillaHudState,
-        render_entity_scene,
-    };
+    use tr_app::entity_renderer::{EntityScene, render_entity_scene};
     use tr_app::save_bridge::world_to_session;
-    use tr_core::{Color, ItemId, NpcId, TileId};
+    use tr_core::{ItemId, NpcId, TileId};
     use tr_sim::inventory::ItemStack;
     use tr_sim::npc::{Npc, vanilla_template};
     use tr_sim::recipes::VanillaRecipeBook;
@@ -631,67 +629,6 @@ mod demo {
         }
     }
 
-    fn snapshot(session: &GameSession) -> EntityScene {
-        let player = &session.player;
-        let inventory = &player.inventory;
-        let light = |pos: Vec2| {
-            session
-                .light
-                .sample(tr_app::game_driver::world_to_tile(pos))
-                .channels()
-        };
-        let mut scene = EntityScene {
-            players: vec![PlayerVisual {
-                position: player.body.position,
-                body_frame: 3,
-                held_item: inventory.selected_item().map(|s| s.item_id.get()),
-                light: light(tr_app::game_driver::player_center(session)),
-                ..PlayerVisual::default()
-            }],
-            hud: Some(VanillaHudState {
-                life: player.vitals.life,
-                max_life: player.vitals.max_life,
-                mana: player.vitals.mana,
-                max_mana: player.vitals.max_mana,
-                hotbar: std::array::from_fn(|i| {
-                    inventory.slots[i].map(|s| (s.item_id.get(), s.stack))
-                }),
-                selected_slot: inventory.selected_hotbar,
-            }),
-            ..EntityScene::default()
-        };
-        for npc in session.npcs.slots.iter().filter(|n| n.active) {
-            let id = npc.npc_id.get();
-            let (frame_count, frame, tint) = match id {
-                22 => (26, 0, Color::WHITE),
-                46 => (7, 0, Color::WHITE),
-                1 => (2, u8::from(!npc.on_ground), Color::rgba(0, 80, 255, 200)),
-                _ => continue,
-            };
-            scene.npcs.push(NpcVisual {
-                npc_id: id,
-                position: npc.position,
-                size: Vec2::new(npc.width, npc.height),
-                facing_right: npc.direction > 0,
-                frame,
-                frame_count,
-                tint,
-                hp_ratio: Some(npc.life as f32 / npc.max_life as f32),
-                light: light(npc.center()),
-            });
-        }
-        for item in session.dropped_items.items.iter().filter(|s| s.active) {
-            // Simulation positions are the top left of a 12 × 12 pickup.
-            let position = item.position + Vec2::new(6., 6.);
-            scene.dropped_items.push(DroppedItemVisual {
-                item_id: item.stack.item_id.get(),
-                position,
-                light: light(position),
-            });
-        }
-        scene
-    }
-
     pub(super) fn run(
         opts: &Options,
         world: &Path,
@@ -720,7 +657,7 @@ mod demo {
         header.blood_moon = session.events.blood_moon;
         header.eclipse = session.events.solar_eclipse;
         header.moon_phase = i32::from(session.events.moon_phase.index());
-        let scene = snapshot(&session);
+        let scene = EntityScene::from_session(&session);
         let feet = session.player.body.position + Vec2::new(10., 42.);
         let camera = Camera2D::new(
             feet - Vec2::new(0., 48.),
@@ -949,13 +886,66 @@ fn decode_track(entry: &tr_assets::xwb::Entry<'_>) -> AppResult<tr_app::audio::A
     })
 }
 
+#[cfg(all(feature = "gpu", not(target_os = "android")))]
+fn play_config(
+    mut args: impl Iterator<Item = OsString>,
+) -> AppResult<tr_app::gpu_shell::PlayConfig> {
+    let mut config = tr_app::gpu_shell::PlayConfig::new(PathBuf::new());
+    while let Some(flag) = args.next() {
+        let key = flag.to_str().ok_or("invalid option")?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {key}"))?;
+        match key {
+            "--content-dir" => config.content_dir = value.into(),
+            "--world" => config.world_path = Some(value.into()),
+            "--catalog" => config.catalog_path = Some(value.into()),
+            "--recipes" => config.recipes_path = Some(value.into()),
+            "--width" => {
+                config.width = value
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| "invalid width")?
+            }
+            "--height" => {
+                config.height = value
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| "invalid height")?
+            }
+            "--zoom" => {
+                config.zoom = value
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| "invalid zoom")?
+            }
+            _ => return Err(format!("unknown option {key}").into()),
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+fn play(args: impl Iterator<Item = OsString>) -> AppResult<()> {
+    #[cfg(all(feature = "gpu", not(target_os = "android")))]
+    return tr_app::gpu_shell::run_desktop(play_config(args)?).map_err(Into::into);
+
+    #[cfg(any(not(feature = "gpu"), target_os = "android"))]
+    {
+        let _ = args;
+        Err("rebuild for desktop with cargo run -p tr-app --features gpu -- play --content-dir <Content>".into())
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let result = if args.first().is_some_and(|cmd| cmd == "test-audio") {
+    let result = if args.first().is_some_and(|cmd| cmd == "play") {
+        play(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|cmd| cmd == "test-audio") {
         AudioOptions::parse(args.into_iter().skip(1)).and_then(AudioOptions::run)
     } else {
         Options::parse(args.into_iter())

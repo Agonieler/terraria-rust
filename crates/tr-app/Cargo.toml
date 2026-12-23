@@ -8,14 +8,24 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+gpu = ["tr-render/gpu", "dep:wgpu", "dep:winit", "dep:pollster", "dep:android-activity"]
+
 [dependencies]
 tr-core.workspace = true
 tr-assets.workspace = true
 tr-format.workspace = true
 tr-protocol.workspace = true
 tr-sim.workspace = true
-tr-render.workspace = true
+tr-render = { workspace = true, features = [] }
 tr-ui.workspace = true
+wgpu = { workspace = true, optional = true }
+winit = { version = "0.30", features = ["android-native-activity"], optional = true }
+pollster = { version = "1", optional = true }
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"], optional = true }
+
+[lints.rust]
+# Rust 2024 requires an exception on the exported Android entry point.
+unsafe_code = "deny"

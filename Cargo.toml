@@ -27,6 +27,7 @@ tr-protocol = { path = "crates/tr-protocol" }
 tr-sim = { path = "crates/tr-sim" }
 tr-render = { path = "crates/tr-render" }
 tr-ui = { path = "crates/tr-ui" }
+wgpu = { version = "26", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

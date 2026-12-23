@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+gpu = ["dep:wgpu"]
+
 [dependencies]
 tr-core.workspace = true
+wgpu = { workspace = true, optional = true }
 
 [lints]
 workspace = true

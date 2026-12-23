@@ -13,6 +13,10 @@ ALLOWED = {
     "tr-prepare": {"tr-core", "tr-assets"},
     "tr-harness": {"tr-core", "tr-format", "tr-protocol", "tr-sim"},
 }
+GPU_DEPS = {
+    "tr-render": {"wgpu"},
+    "tr-app": {"wgpu", "winit", "pollster", "android-activity"},
+}
 
 
 def violations(packages):
@@ -22,6 +26,13 @@ def violations(packages):
 
     for pkg in packages:
         source = pkg["name"]
+        allowed = GPU_DEPS.get(source, set())
+        gpu = set(pkg["features"].get("gpu", []))
+        expected = {f"dep:{name}" for name in allowed}
+        if source == "tr-app":
+            expected.add("tr-render/gpu")
+        if gpu != expected:
+            yield f"Unexpected gpu feature wiring in {source}: {sorted(gpu ^ expected)}"
         for dep in pkg["dependencies"]:
             # Cargo keeps the package name here even for renamed dependencies.
             target = dep["name"]
@@ -30,16 +41,24 @@ def violations(packages):
                     yield f"Forbidden workspace edge {source} -> {target}"
                 if dep.get("path") != str(members[target]):
                     yield f"{source} must use the workspace copy of {target}"
-            elif source in {"tr-core", "tr-sim"}:
-                yield f"External dependency in headless code {source} -> {target}"
+            elif target not in allowed:
+                yield f"Forbidden external dependency {source} -> {target}"
+            else:
+                platform = 'cfg(target_os = "android")' if target == "android-activity" else None
+                if not dep["optional"] or dep["kind"] is not None or dep["target"] != platform:
+                    yield f"Invalid GPU dependency declaration {source} -> {target}"
 
 
 if __name__ == "__main__":
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
         cwd=ROOT,
     ))
-    errors = list(violations(metadata["packages"]))
+    members = set(metadata["workspace_members"])
+    errors = list(violations([pkg for pkg in metadata["packages"] if pkg["id"] in members]))
+    for node in metadata["resolve"]["nodes"]:
+        if node["id"] not in members or "gpu" in node["features"]:
+            errors.append(f"Default builds must stay headless and workspace-only: {node['id']}")
     if errors:
         raise SystemExit("\n".join(errors))
     print(f"Dependency boundaries verified for {len(ALLOWED)} crates.")

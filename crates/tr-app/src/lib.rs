@@ -1,8 +1,10 @@
-//! Shared desktop and Android shell for headless world previews.
+//! Shared desktop and Android shell for headless previews and optional GPU play.
 
 pub mod audio;
 pub mod entity_renderer;
 pub mod game_driver;
+#[cfg(feature = "gpu")]
+pub mod gpu_shell;
 pub mod live_client;
 pub mod renderer;
 pub mod save_bridge;

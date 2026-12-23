@@ -238,6 +238,8 @@ struct SkylineSegment {
 
 #[derive(Clone, Debug)]
 struct AtlasPage {
+    #[cfg(feature = "gpu")]
+    revision: std::sync::Arc<()>,
     width: u32,
     height: u32,
     pixels: Vec<u8>,
@@ -248,6 +250,8 @@ impl AtlasPage {
     fn new(width: u32, height: u32) -> Self {
         let pixel_count = width as usize * height as usize;
         Self {
+            #[cfg(feature = "gpu")]
+            revision: std::sync::Arc::default(),
             width,
             height,
             pixels: vec![0; pixel_count.saturating_mul(4)],
@@ -517,7 +521,16 @@ impl TextureAtlas {
         self.entries.iter().map(|(key, region)| (*key, *region))
     }
 
+    // Each renderer can detect stale pages even after another renderer has
+    // consumed the dirty list, or when swapping between same-sized atlases.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn page_revision(&self, page: u16) -> &std::sync::Arc<()> {
+        &self.pages[usize::from(page)].revision
+    }
+
     fn mark_dirty(&mut self, page: u16) {
+        #[cfg(feature = "gpu")]
+        std::sync::Arc::make_mut(&mut self.pages[usize::from(page)].revision);
         if let Err(index) = self.dirty_pages.binary_search(&page) {
             self.dirty_pages.insert(index, page);
         }

@@ -99,6 +99,81 @@ pub struct EntityScene {
     pub hud: Option<VanillaHudState>,
 }
 
+impl EntityScene {
+    /// Snapshot the session without holding simulation borrows during drawing.
+    pub fn from_session(session: &tr_sim::session::GameSession) -> Self {
+        let player = &session.player;
+        let inventory = &player.inventory;
+        let light = |pos: Vec2| {
+            session
+                .light
+                .sample(crate::game_driver::world_to_tile(pos))
+                .channels()
+        };
+        let mut scene = EntityScene {
+            players: vec![PlayerVisual {
+                position: player.body.position,
+                body_frame: 3,
+                held_item: inventory.selected_item().map(|s| s.item_id.get()),
+                light: light(crate::game_driver::player_center(session)),
+                ..PlayerVisual::default()
+            }],
+            hud: Some(VanillaHudState {
+                life: player.vitals.life,
+                max_life: player.vitals.max_life,
+                mana: player.vitals.mana,
+                max_mana: player.vitals.max_mana,
+                hotbar: std::array::from_fn(|i| {
+                    inventory.slots[i].map(|s| (s.item_id.get(), s.stack))
+                }),
+                selected_slot: inventory.selected_hotbar,
+            }),
+            ..EntityScene::default()
+        };
+        for npc in session.npcs.slots.iter().filter(|n| n.active) {
+            let id = npc.npc_id.get();
+            let (frame_count, frame, tint) = match id {
+                17 | 22 => (26, 0, Color::WHITE),
+                2 => (2, 0, Color::WHITE),
+                3 => (3, 0, Color::WHITE),
+                46 => (7, 0, Color::WHITE),
+                1 => (2, u8::from(!npc.on_ground), Color::rgba(0, 80, 255, 200)),
+                _ => (1, 0, Color::WHITE),
+            };
+            scene.npcs.push(NpcVisual {
+                npc_id: id,
+                position: npc.position,
+                size: Vec2::new(npc.width, npc.height),
+                facing_right: npc.direction > 0,
+                frame,
+                frame_count,
+                tint,
+                hp_ratio: Some(npc.life as f32 / npc.max_life.max(1) as f32),
+                light: light(npc.center()),
+            });
+        }
+        for item in session.dropped_items.items.iter().filter(|s| s.active) {
+            // Simulation positions are the top left of a 12 × 12 pickup.
+            let position = item.position + Vec2::new(6., 6.);
+            scene.dropped_items.push(DroppedItemVisual {
+                item_id: item.stack.item_id.get(),
+                position,
+                light: light(position),
+            });
+        }
+        for projectile in session.projectiles.slots.iter().filter(|p| p.active) {
+            let position =
+                projectile.position + Vec2::new(projectile.width, projectile.height) * 0.5;
+            scene.projectiles.push(ProjectileVisual {
+                projectile_id: projectile.proj_id.get(),
+                position,
+                light: light(position),
+            });
+        }
+        scene
+    }
+}
+
 // Use the same clipped, straight-alpha pixel sampler as terrain. Mirroring
 // operates within the selected cell, including when only part is on screen.
 fn blit(

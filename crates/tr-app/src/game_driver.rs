@@ -635,7 +635,7 @@ impl GameDriver {
         }
     }
 
-    fn effective_facing_right(&self) -> bool {
+    pub(crate) fn effective_facing_right(&self) -> bool {
         let vx = self.session.player.body.velocity.x;
         if vx > 0.05 {
             true
