@@ -1,6 +1,7 @@
 //! Shared desktop and Android shell for headless world previews.
 
 pub mod audio;
+pub mod entity_renderer;
 pub mod game_driver;
 pub mod live_client;
 pub mod renderer;
