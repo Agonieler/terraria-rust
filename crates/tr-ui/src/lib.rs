@@ -4,6 +4,7 @@
 pub mod hud;
 pub mod inventory;
 pub mod map;
+pub mod menus;
 pub mod settings;
 pub mod touch;
 

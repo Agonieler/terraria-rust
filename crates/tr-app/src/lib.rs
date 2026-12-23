@@ -3,12 +3,14 @@
 pub mod audio;
 pub mod entity_renderer;
 pub mod game_driver;
+pub mod gpu_scene;
 #[cfg(feature = "gpu")]
 pub mod gpu_shell;
 pub mod live_client;
 pub mod renderer;
 pub mod save_bridge;
 pub mod texture_cache;
+pub mod ui_renderer;
 pub mod world_bridge;
 
 /// Boundary types shared by the desktop and mobile adapters.
