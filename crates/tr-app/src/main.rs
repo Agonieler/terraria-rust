@@ -1,20 +1,283 @@
-//! Desktop entry point for headless save previews.
+//! Desktop entry point for headless save and live server previews.
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tr_app::live_client::{LiveClient, LiveClientConfig};
 use tr_app::{renderer::render_world, texture_cache::TextureCache, world_bridge::WorldSnapshot};
-use tr_core::{Rect, Vec2};
-use tr_format::world::World;
+use tr_core::{IVec2, Rect, Vec2};
+use tr_format::world::{World, WorldHeader};
+use tr_protocol::{
+    frame::{decode_frame, encode_frame},
+    packet::{CONNECT_VERSION, PacketMessage as Message},
+};
 use tr_render::{Camera2D, TILE_SIZE_PX, software::encode_png};
+use tr_sim::catalog::GameCatalog;
+use tr_sim::tiles::{WorldTiles, coating};
 
-const USAGE: &str = "tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]";
+const USAGE: &str = "tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]\ntr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]";
+
+type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+enum Source {
+    Save(PathBuf),
+    Live {
+        host: String,
+        config: LiveClientConfig,
+        timeout: Duration,
+    },
+}
+
+// Recompute the remaining budget on partial reads, including fragmented frames.
+struct Connection {
+    socket: TcpStream,
+    deadline: Instant,
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "live sync timed out"))
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.read(buf)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket
+            .set_write_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+fn send(stream: &mut impl Write, message: Message) -> AppResult<()> {
+    let mut frame = Vec::new();
+    encode_frame(message.id(), &message.encode()?, &mut frame)?;
+    stream.write_all(&frame)?;
+    Ok(())
+}
+
+fn receive(stream: &mut impl Read) -> AppResult<Message> {
+    let mut header = [0; 2];
+    stream.read_exact(&mut header)?;
+    let mut frame = header.to_vec();
+    frame.resize(usize::from(u16::from_le_bytes(header)).max(2), 0);
+    stream.read_exact(&mut frame[2..])?;
+    let (packet, _) = decode_frame(&frame)?.ok_or("incomplete server packet")?;
+    Ok(Message::decode(packet)?)
+}
+
+struct LiveSnapshot {
+    world: WorldSnapshot,
+    packets: usize,
+    sections: usize,
+}
+
+fn fetch_world(
+    host: &str,
+    config: LiveClientConfig,
+    timeout: Duration,
+    center: [Option<i32>; 2],
+) -> AppResult<LiveSnapshot> {
+    let data = fs::read(".local/prepared/catalog.trcat")
+        .map_err(|e| format!("live tile framing requires .local/prepared/catalog.trcat: {e}"))?;
+    let catalog = GameCatalog::from_bytes(&data).map_err(|e| e.to_string())?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("timeout too large")?;
+    let mut last = io::Error::other("no server address resolved");
+    for address in host.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, remaining(deadline)?) {
+            Ok(socket) => {
+                socket.set_nodelay(true)?;
+                let mut stream = Connection { socket, deadline };
+                let result = sync_world(&mut stream, config, center, &catalog);
+                let _ = stream.socket.shutdown(Shutdown::Both);
+                return result.map_err(|e| {
+                    if e.downcast_ref::<io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        )
+                    }) {
+                        "live sync timed out".into()
+                    } else {
+                        e
+                    }
+                });
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last.into())
+}
+
+fn sync_world(
+    stream: &mut (impl Read + Write),
+    config: LiveClientConfig,
+    center: [Option<i32>; 2],
+    catalog: &GameCatalog,
+) -> AppResult<LiveSnapshot> {
+    let mut client = LiveClient::new(config);
+    let mut header = WorldHeader::default();
+    let mut has_slot = false;
+    let mut expected = None;
+    let mut spawn_received = false;
+    let mut center_received = false;
+    let mut target = IVec2::new(0, 0);
+    send(
+        stream,
+        Message::ConnectRequest {
+            version: CONNECT_VERSION.into(),
+        },
+    )?;
+    loop {
+        let message = receive(stream)?;
+        // LiveClient owns the handshake. Retain extra renderer metadata from
+        // WorldInfo before passing the packet to the state machine.
+        match &message {
+            Message::SetUserSlot { player_id, .. } => {
+                if has_slot || *player_id == u8::MAX {
+                    return Err("invalid player slot".into());
+                }
+                has_slot = true;
+            }
+            Message::WorldInfo {
+                width,
+                height,
+                spawn_x,
+                spawn_y,
+                time,
+                time_flags,
+                moon_phase,
+                game_mode,
+                world_id,
+                ..
+            } => {
+                if !has_slot
+                    || !(1..=8400).contains(width)
+                    || !(1..=2400).contains(height)
+                    || !(0..*width).contains(spawn_x)
+                    || !(0..*height).contains(spawn_y)
+                {
+                    return Err("invalid live world dimensions or spawn".into());
+                }
+                let state = client.state();
+                if !state.tiles.is_empty()
+                    && (state.tiles.width() != *width as usize
+                        || state.tiles.height() != *height as usize
+                        || state.world_id != *world_id
+                        || state.spawn != IVec2::new((*spawn_x).into(), (*spawn_y).into()))
+                {
+                    return Err("world changed during live transfer".into());
+                }
+                target = IVec2::new(
+                    center[0].unwrap_or((*spawn_x).into()),
+                    center[1].unwrap_or((*spawn_y).into()),
+                );
+                if !(0..i32::from(*width)).contains(&target.x)
+                    || !(0..i32::from(*height)).contains(&target.y)
+                {
+                    return Err("camera center outside live world".into());
+                }
+                header.time = f64::from(*time);
+                header.daytime = time_flags & 1 != 0;
+                header.blood_moon = time_flags & 2 != 0;
+                header.eclipse = time_flags & 4 != 0;
+                header.moon_phase = i32::from(*moon_phase);
+                header.game_mode = i32::from(*game_mode);
+            }
+            Message::Status { status_max, .. } if expected.is_none() => {
+                expected = Some(usize::try_from(*status_max)?);
+            }
+            Message::TileSection(section) => {
+                let bounds = section.bounds();
+                if bounds.intersection(client.state().tiles.bounds()) != Some(bounds)
+                    || bounds.width > 200
+                    || bounds.height > 150
+                {
+                    return Err("invalid live tile section bounds".into());
+                }
+                spawn_received |= bounds.contains(client.state().spawn);
+                center_received |= bounds.contains(target);
+                live_tiles::populate(section, &mut client.state.tiles, catalog)?;
+            }
+            Message::CompleteConnectionAndSpawn => {
+                if !spawn_received
+                    || expected.is_some_and(|n| client.state().sections_received != n)
+                {
+                    return Err("incomplete live spawn area".into());
+                }
+                if !center_received {
+                    return Err("camera center was not streamed by server".into());
+                }
+            }
+            _ => {}
+        }
+        for mut reply in client.apply_message(message)? {
+            if let Message::RequestTileData { x, y } = &mut reply {
+                if center != [None, None] {
+                    (*x, *y) = (target.x, target.y);
+                }
+            }
+            send(stream, reply)?;
+        }
+        if client.state().spawn_complete {
+            break;
+        }
+    }
+    let state = client.into_state();
+    header.name = state.world_name;
+    header.id = state.world_id;
+    header.width = state.tiles.width() as i32;
+    header.height = state.tiles.height() as i32;
+    header.right = header.width * 16;
+    header.bottom = header.height * 16;
+    header.spawn = [state.spawn.x, state.spawn.y];
+    header.surface = f64::from(state.surface_y);
+    header.rock_layer = f64::from(state.rock_y);
+    Ok(LiveSnapshot {
+        packets: state.packets_received,
+        sections: state.sections_received,
+        world: WorldSnapshot {
+            header,
+            tiles: state.tiles,
+        },
+    })
+}
+
+fn visible_tiles(world: &WorldTiles, camera: Camera2D) -> usize {
+    let Some(rect) = camera.visible_tile_bounds(0).intersection(world.bounds()) else {
+        return 0;
+    };
+    (rect.y..rect.bottom() as i32)
+        .flat_map(|y| (rect.x..rect.right() as i32).map(move |x| IVec2::new(x, y)))
+        .filter(|&p| {
+            world
+                .get(p)
+                .is_some_and(|cell| cell.active.is_some() && !cell.has_coating(coating::INVISIBLE))
+        })
+        .count()
+}
 
 struct Options {
     content: PathBuf,
-    world: PathBuf,
+    source: Source,
     out: PathBuf,
     width: u32,
     height: u32,
@@ -25,9 +288,14 @@ struct Options {
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
-        if args.next().as_deref() != Some("render-world".as_ref()) {
-            return Err(USAGE.into());
-        }
+        let live = match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("render-world") => false,
+            Some("live-render") => true,
+            _ => return Err(USAGE.into()),
+        };
+        let mut host = None;
+        let mut config = LiveClientConfig::default();
+        let mut timeout_ms = 15000u64;
         let (mut content, mut world, mut out) = (None, None, None);
         let (mut width, mut height, mut zoom) = (1280, 720, 2.0f32);
         let (mut x, mut y) = (None, None);
@@ -39,7 +307,14 @@ impl Options {
             let invalid = |_| format!("invalid value for {key}");
             match key {
                 "--content-dir" => content = Some(value.into()),
-                "--world" => world = Some(value.into()),
+                "--world" if !live => world = Some(PathBuf::from(value)),
+                "--host" if live => host = Some(value.into_string().map_err(|_| "invalid host")?),
+                "--name" if live => {
+                    config.player_name = value.into_string().map_err(|_| "invalid name")?
+                }
+                "--timeout-ms" if live => {
+                    timeout_ms = value.to_string_lossy().parse().map_err(invalid)?
+                }
                 "--out" => out = Some(value.into()),
                 "--width" => width = value.to_string_lossy().parse().map_err(invalid)?,
                 "--height" => height = value.to_string_lossy().parse().map_err(invalid)?,
@@ -59,7 +334,21 @@ impl Options {
         }
         Ok(Self {
             content: content.ok_or("missing --content-dir")?,
-            world: world.ok_or("missing --world")?,
+            source: if live {
+                if timeout_ms == 0 {
+                    return Err("timeout must be positive".into());
+                }
+                if config.player_name.trim().is_empty() {
+                    return Err("empty player name".into());
+                }
+                Source::Live {
+                    host: host.filter(|h| !h.is_empty()).ok_or("missing --host")?,
+                    config,
+                    timeout: Duration::from_millis(timeout_ms),
+                }
+            } else {
+                Source::Save(world.ok_or("missing --world")?)
+            },
             out: out.ok_or("missing --out")?,
             width,
             height,
@@ -69,9 +358,22 @@ impl Options {
         })
     }
 
-    fn run(self) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(self) -> AppResult<()> {
         let start = Instant::now();
-        let snapshot = WorldSnapshot::from_world(&World::decode(&fs::read(&self.world)?)?)?;
+        let (snapshot, live) = match self.source {
+            Source::Save(path) => (
+                WorldSnapshot::from_world(&World::decode(&fs::read(path)?)?)?,
+                None,
+            ),
+            Source::Live {
+                host,
+                config,
+                timeout,
+            } => {
+                let live = fetch_world(&host, config, timeout, [self.x, self.y])?;
+                (live.world, Some((live.packets, live.sections)))
+            }
+        };
         let h = &snapshot.header;
         let x = self.x.unwrap_or(h.spawn[0]);
         let y = self.y.unwrap_or(h.spawn[1]);
@@ -85,6 +387,22 @@ impl Options {
         let image = render_world(&snapshot.tiles, h, camera, &mut cache)?;
         let elapsed = render_start.elapsed();
         fs::write(&self.out, encode_png(&image))?;
+        if let Some((packets, sections)) = live {
+            println!(
+                "{} at ({x}, {y}), {}x{} @ {}x -> {}",
+                h.name,
+                self.width,
+                self.height,
+                self.zoom,
+                self.out.display()
+            );
+            println!(
+                "{packets} packets received, {sections} sections, {} tiles rendered, elapsed {} ms",
+                visible_tiles(&snapshot.tiles, camera),
+                start.elapsed().as_millis()
+            );
+            return Ok(());
+        }
         let (tiles, walls) = cache.counts();
         println!(
             "{} (seed {}, rock {}) at ({x}, {y}), {}x{} @ {}x -> {}",
@@ -122,6 +440,266 @@ fn main() -> ExitCode {
     }
 }
 
+// TileSection currently validates raw DEFLATE and exposes only the rectangle.
+// Expand the validated stream with a fixed output limit for the desktop adapter.
+mod live_tiles {
+    use super::*;
+    use tr_app::world_bridge::{WALL_ILLUMINANT, WALL_INVISIBLE};
+    use tr_core::{TileId, WallId};
+    use tr_protocol::packet::{BinaryReader, TileSection};
+    use tr_sim::tiles::{LiquidKind, Slope, TileCell};
+
+    struct Bits<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> AppResult<usize> {
+            let mut value = 0;
+            for i in 0..n {
+                let byte = self.bytes.get(self.pos / 8).ok_or("short DEFLATE stream")?;
+                value |= usize::from(byte >> (self.pos % 8) & 1) << i;
+                self.pos += 1;
+            }
+            Ok(value)
+        }
+    }
+
+    // Canonical Huffman codes grouped by length, in symbol order.
+    struct Codes([Vec<usize>; 16]);
+
+    impl Codes {
+        fn new(lengths: &[usize]) -> Self {
+            let mut by_len: [Vec<usize>; 16] = Default::default();
+            for (symbol, &len) in lengths.iter().enumerate() {
+                by_len[len].push(symbol);
+            }
+            Self(by_len)
+        }
+
+        fn next(&self, bits: &mut Bits<'_>) -> AppResult<usize> {
+            let mut index = 0;
+            for symbols in &self.0[1..] {
+                index = index * 2 + bits.read(1)?;
+                if let Some(&symbol) = symbols.get(index) {
+                    return Ok(symbol);
+                }
+                index -= symbols.len();
+            }
+            Err("invalid DEFLATE code".into())
+        }
+
+        fn tables(bits: &mut Bits<'_>, kind: usize) -> AppResult<(Self, Self)> {
+            if kind == 1 {
+                let mut lengths = [8; 288];
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                return Ok((Self::new(&lengths), Self::new(&[5; 32])));
+            }
+            let literals = bits.read(5)? + 257;
+            let distances = bits.read(5)? + 1;
+            let n = bits.read(4)? + 4;
+            let mut code_lengths = [0; 19];
+            let order = [
+                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+            ];
+            for &i in &order[..n] {
+                code_lengths[i] = bits.read(3)?;
+            }
+            let codes = Self::new(&code_lengths);
+            let mut lengths = Vec::with_capacity(literals + distances);
+            while lengths.len() < literals + distances {
+                let (value, count) = match codes.next(bits)? {
+                    16 => (
+                        *lengths.last().ok_or("missing code length")?,
+                        bits.read(2)? + 3,
+                    ),
+                    17 => (0, bits.read(3)? + 3),
+                    18 => (0, bits.read(7)? + 11),
+                    length => (length, 1),
+                };
+                lengths.resize(lengths.len() + count, value);
+            }
+            Ok((
+                Self::new(&lengths[..literals]),
+                Self::new(&lengths[literals..]),
+            ))
+        }
+    }
+
+    fn inflate(section: &TileSection) -> AppResult<Vec<u8>> {
+        // At most 200 x 150 cells with up to 18 bytes each, plus entity data.
+        const LIMIT: usize = 1024 * 1024;
+        let mut bits = Bits {
+            bytes: section.compressed(),
+            pos: 0,
+        };
+        let mut out = Vec::new();
+        loop {
+            let last = bits.read(1)?;
+            let kind = bits.read(2)?;
+            if kind == 0 {
+                bits.pos = bits.pos.next_multiple_of(8);
+                let len = bits.read(16)?;
+                bits.read(16)?;
+                let start = bits.pos / 8;
+                out.extend_from_slice(&bits.bytes[start..start + len]);
+                bits.pos += len * 8;
+            } else {
+                let (literals, distances) = Codes::tables(&mut bits, kind)?;
+                loop {
+                    let symbol = literals.next(&mut bits)?;
+                    match symbol {
+                        0..=255 => out.push(symbol as u8),
+                        256 => break,
+                        _ => {
+                            let len = match symbol {
+                                257..=264 => symbol - 254,
+                                285 => 258,
+                                _ => {
+                                    let extra = (symbol - 261) / 4;
+                                    3 + ((4 + (symbol - 265) % 4) << extra) + bits.read(extra)?
+                                }
+                            };
+                            let code = distances.next(&mut bits)?;
+                            let distance = if code < 4 {
+                                code + 1
+                            } else {
+                                let extra = code / 2 - 1;
+                                1 + ((2 + code % 2) << extra) + bits.read(extra)?
+                            };
+                            for _ in 0..len {
+                                out.push(out[out.len() - distance]);
+                            }
+                        }
+                    }
+                    if out.len() > LIMIT {
+                        return Err("oversized live tile section".into());
+                    }
+                }
+            }
+            if out.len() > LIMIT {
+                return Err("oversized live tile section".into());
+            }
+            if last != 0 {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn read_run(
+        reader: &mut BinaryReader<'_>,
+        catalog: &GameCatalog,
+    ) -> AppResult<(TileCell, u32)> {
+        let mut flags = [0; 4];
+        for byte in &mut flags {
+            *byte = reader.read_u8()?;
+            if *byte & 1 == 0 {
+                break;
+            }
+        }
+        let [a, b, c, d] = flags;
+        let mut cell = TileCell {
+            slope: match (b >> 4) & 7 {
+                1 => Slope::HalfBrick,
+                2 => Slope::BottomLeft,
+                3 => Slope::BottomRight,
+                4 => Slope::TopLeft,
+                5 => Slope::TopRight,
+                _ => Slope::Full,
+            },
+            actuator: c & 2 != 0,
+            actuated: c & 4 != 0,
+            wires: [b & 2 != 0, b & 4 != 0, b & 8 != 0, c & 32 != 0],
+            coatings: (u8::from(d & 2 != 0) * coating::INVISIBLE)
+                | (u8::from(d & 4 != 0) * WALL_INVISIBLE)
+                | (u8::from(d & 8 != 0) * coating::ILLUMINANT)
+                | (u8::from(d & 16 != 0) * WALL_ILLUMINANT),
+            ..TileCell::empty()
+        };
+        if a & 2 != 0 {
+            let raw = if a & 32 != 0 {
+                reader.read_u16()?
+            } else {
+                reader.read_u8()?.into()
+            };
+            let id = TileId::new(raw).map_err(|_| "invalid live tile ID")?;
+            cell.active = Some(id);
+            (cell.frame_x, cell.frame_y) = if catalog
+                .tile(id)
+                .ok_or("missing tile definition")?
+                .frame_important
+            {
+                (reader.read_i16()?, reader.read_i16()?)
+            } else {
+                (-1, -1)
+            };
+            if c & 8 != 0 {
+                cell.tile_paint = reader.read_u8()?;
+            }
+        }
+        let mut wall = 0u16;
+        if a & 4 != 0 {
+            wall = reader.read_u8()?.into();
+            if c & 16 != 0 {
+                cell.wall_paint = reader.read_u8()?;
+            }
+        }
+        if a & 24 != 0 {
+            cell.liquid_amount = reader.read_u8()?;
+            cell.liquid_kind = match a & 24 {
+                _ if c & 128 != 0 => LiquidKind::Shimmer,
+                8 => LiquidKind::Water,
+                16 => LiquidKind::Lava,
+                _ => LiquidKind::Honey,
+            };
+        }
+        if c & 64 != 0 {
+            wall |= u16::from(reader.read_u8()?) << 8;
+        }
+        if wall != 0 {
+            cell.wall = Some(WallId::new(wall).map_err(|_| "invalid live wall ID")?);
+        }
+        let repeats = match a >> 6 {
+            1 => u32::from(reader.read_u8()?),
+            2 => u32::from(reader.read_u16()?),
+            _ => 0,
+        };
+        Ok((cell, repeats + 1))
+    }
+
+    pub(super) fn populate(
+        section: &TileSection,
+        tiles: &mut WorldTiles,
+        catalog: &GameCatalog,
+    ) -> AppResult<()> {
+        let bounds = section.bounds();
+        let bytes = inflate(section)?;
+        let mut reader = BinaryReader::new(&bytes[12..]);
+        let area = bounds.width * bounds.height;
+        let mut pos = 0;
+        // Network runs advance across rows and can wrap through several rows.
+        // The trailing chest, sign and entity lists are irrelevant to terrain.
+        while pos < area {
+            let (cell, len) = read_run(&mut reader, catalog)?;
+            if len > area - pos {
+                return Err("live tile run exceeds section".into());
+            }
+            for offset in pos..pos + len {
+                let x = bounds.x + (offset % bounds.width) as i32;
+                let y = bounds.y + (offset / bounds.width) as i32;
+                *tiles
+                    .get_mut(IVec2::new(x, y))
+                    .ok_or("tile outside world")? = cell;
+            }
+            pos += len;
+        }
+        tiles.clear_dirty();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +726,174 @@ mod tests {
             "--other 1",
         ] {
             assert!(parse(invalid).is_err());
+        }
+    }
+    #[test]
+    fn live_options_are_scoped_to_their_command() {
+        let live = |args: &str| {
+            let command = format!("live-render --content-dir Content --out demo.png {args}");
+            Options::parse(command.split_whitespace().map(OsString::from))
+        };
+        let options = live("--host localhost:7777").unwrap();
+        let Source::Live {
+            config, timeout, ..
+        } = options.source
+        else {
+            panic!()
+        };
+        assert_eq!(config.player_name, LiveClientConfig::default().player_name);
+        assert_eq!(timeout, Duration::from_secs(15));
+        assert_eq!(
+            (options.width, options.height, options.zoom),
+            (1280, 720, 2.0)
+        );
+        let options =
+            live("--host [::1]:7777 --timeout-ms 47 --name Ada --x 55 --zoom 1.5").unwrap();
+        let Source::Live {
+            host,
+            config,
+            timeout,
+        } = options.source
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (host.as_str(), config.player_name.as_str(), timeout),
+            ("[::1]:7777", "Ada", Duration::from_millis(47))
+        );
+        assert_eq!((options.x, options.y, options.zoom), (Some(55), None, 1.5));
+        assert!(live("").is_err());
+        for flags in [
+            "--timeout-ms 0",
+            "--timeout-ms -1",
+            "--world demo.wld",
+            "--name",
+            "--zoom NaN",
+        ] {
+            assert!(live(&format!("--host localhost:7777 {flags}")).is_err());
+        }
+        assert!(parse("--host localhost:7777").is_err());
+        assert_eq!(
+            remaining(Instant::now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[derive(Default)]
+    struct Replay {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Replay {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(2);
+            self.input.read(&mut buf[..n])
+        }
+    }
+
+    impl Write for Replay {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn replay(body: Option<&[u8]>) -> Replay {
+        let mut stream = Replay::default();
+        let input = stream.input.get_mut();
+        for packet in [
+            Message::SetUserSlot {
+                player_id: 3,
+                flags: 0,
+            },
+            Message::WorldInfo {
+                time: 1234,
+                time_flags: 3,
+                moon_phase: 6,
+                width: 4,
+                height: 2,
+                spawn_x: 1,
+                spawn_y: 1,
+                world_surface: 1,
+                rock_layer: 2,
+                world_id: 43,
+                world_name: "Synthetic".into(),
+                game_mode: 1,
+                trailing: Vec::new(),
+            },
+        ] {
+            send(input, packet).unwrap();
+        }
+        if let Some(body) = body {
+            // Final stored DEFLATE block with a 4x2 rectangle at the origin.
+            let len = (12 + body.len()) as u16;
+            let mut bytes = vec![1];
+            bytes.extend(len.to_le_bytes());
+            bytes.extend((!len).to_le_bytes());
+            bytes.extend([0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0]);
+            bytes.extend(body);
+            let section = tr_protocol::packet::TileSection::decode(&bytes).unwrap();
+            send(input, Message::TileSection(section)).unwrap();
+        }
+        send(input, Message::CompleteConnectionAndSpawn).unwrap();
+        stream
+    }
+
+    #[test]
+    fn live_sync_preserves_clock_expands_row_runs_and_replies_to_spawn() {
+        let mut stream = replay(Some(&[64, 2, 66, 0, 4]));
+        let result = sync_world(
+            &mut stream,
+            LiveClientConfig::default(),
+            [Some(3), None],
+            &GameCatalog::starter_vanilla(),
+        )
+        .unwrap();
+        assert_eq!((result.packets, result.sections), (4, 1));
+        let h = result.world.header;
+        assert_eq!((h.name.as_str(), h.id, h.spawn), ("Synthetic", 43, [1, 1]));
+        assert_eq!((h.width, h.height, h.surface, h.rock_layer), (4, 2, 1., 2.));
+        assert!(h.daytime && h.blood_moon && !h.eclipse);
+        assert_eq!((h.time, h.moon_phase, h.game_mode), (1234., 6, 1));
+        let tiles = result.world.tiles;
+        assert!(tiles.get(IVec2::new(2, 0)).unwrap().active.is_none());
+        for p in [IVec2::new(3, 0), IVec2::new(0, 1), IVec2::new(3, 1)] {
+            let cell = tiles.get(p).unwrap();
+            assert_eq!(cell.active.unwrap().get(), 0);
+            assert_eq!((cell.frame_x, cell.frame_y), (-1, -1));
+        }
+        let mut replies = stream.output.as_slice();
+        let mut messages = Vec::new();
+        while !replies.is_empty() {
+            messages.push(receive(&mut replies).unwrap());
+        }
+        assert!(messages.contains(&Message::RequestTileData { x: 3, y: 1 }));
+        assert!(matches!(
+            messages.last(),
+            Some(Message::SpawnPlayer {
+                player_id: 3,
+                spawn_x: 1,
+                spawn_y: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn live_sync_rejects_missing_short_and_overlong_sections() {
+        for body in [None, Some(&[66u8][..]), Some(&[64, 8][..])] {
+            assert!(
+                sync_world(
+                    &mut replay(body),
+                    LiveClientConfig::default(),
+                    [None, None],
+                    &GameCatalog::starter_vanilla()
+                )
+                .is_err()
+            );
         }
     }
 }

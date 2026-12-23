@@ -44,10 +44,12 @@ try
         var catalog = Catalog.Read(server);
         var options = new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
         using (var file = File.Create("catalog.json")) JsonSerializer.Serialize(file, catalog.Summary(count), options);
-        using (var file = File.Create("recipes.json")) JsonSerializer.Serialize(file, recipes, options);
+        var recipeData = JsonSerializer.SerializeToElement(recipes, options);
+        using (var file = File.Create("recipes.json")) JsonSerializer.Serialize(file, recipeData, options);
+        using (var file = File.Create("recipes.trrec")) RecipeBinary.Write(file, recipeData);
         using (var file = File.Create("catalog.trcat")) catalog.WriteBinary(file);
 
-        foreach (string name in new[] { "catalog.json", "recipes.json", "catalog.trcat" })
+        foreach (string name in new[] { "catalog.json", "recipes.json", "catalog.trcat", "recipes.trrec" })
             File.Move(name, Path.Combine(output, name), overwrite: true);
         Console.WriteLine($"Terraria {Catalog.Version} release {Catalog.Release} exported to {output}");
         Console.WriteLine($"{catalog.Tiles.Length} tiles, {catalog.Walls.Length} walls, {catalog.Items.Length} items, " +

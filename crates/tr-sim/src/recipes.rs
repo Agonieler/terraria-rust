@@ -4,7 +4,7 @@
 //! checks the environment, stations, liquids, biomes, and every ingredient
 //! before consuming anything from an [`ItemSource`].
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
@@ -365,12 +365,287 @@ pub const RECIPE_GROUP_IRON_BAR: u16 = 1;
 /// Recipe group identifier for interchangeable evil-tier bars.
 pub const RECIPE_GROUP_EVIL_BAR: u16 = 2;
 
+/// One TRREC1 group. Its signed wire ID is independent of the starter registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaRecipeGroup {
+    pub id: i32,
+    pub decraft_item_id: ItemId,
+    pub valid_items: Vec<ItemId>,
+}
+
+/// Release 329 flags in wire order. Alchemy describes consumption, not eligibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VanillaRecipeFlags(u16);
+
+impl VanillaRecipeFlags {
+    pub const NEED_WATER: Self = Self(1 << 0);
+    pub const NEED_LAVA: Self = Self(1 << 1);
+    pub const NEED_HONEY: Self = Self(1 << 2);
+    pub const NEED_SNOW_BIOME: Self = Self(1 << 3);
+    pub const NEED_GRAVEYARD_BIOME: Self = Self(1 << 4);
+    pub const ALCHEMY: Self = Self(1 << 5);
+    pub const NEED_TORCH_GODS_FAVOR: Self = Self(1 << 6);
+    pub const NEED_MECHDUSA: Self = Self(1 << 7);
+    pub const CRIMSON: Self = Self(1 << 8);
+    pub const CORRUPTION: Self = Self(1 << 9);
+    pub const NOT_DECRAFTABLE: Self = Self(1 << 10);
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    fn permits(self, conditions: VanillaCraftingConditions) -> bool {
+        (!self.contains(Self::NEED_TORCH_GODS_FAVOR) || conditions.torch_gods_favor)
+            && (!self.contains(Self::NEED_MECHDUSA) || conditions.mechdusa)
+            && (!self.contains(Self::CRIMSON) || conditions.crimson)
+            && (!self.contains(Self::CORRUPTION) || conditions.corruption)
+    }
+}
+
+/// Additional player and world conditions. Unspecified gates are closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VanillaCraftingConditions {
+    pub torch_gods_favor: bool,
+    pub mechdusa: bool,
+    pub crimson: bool,
+    pub corruption: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaRecipe {
+    pub id: u16,
+    pub create_item: ItemId,
+    pub create_stack: u16,
+    pub required_tiles: Vec<TileId>,
+    pub ingredients: Vec<Ingredient>,
+    pub accepted_groups: Vec<i32>,
+    pub flags: VanillaRecipeFlags,
+    pub custom_shimmer_results: Vec<Ingredient>,
+}
+
+/// Validated, ordered TRREC1 data. Read-only slices keep all wire lengths representable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaRecipeBook {
+    groups: Vec<VanillaRecipeGroup>,
+    recipes: Vec<VanillaRecipe>,
+}
+
+struct RecipeReader<'a>(&'a [u8]);
+
+impl RecipeReader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], &'static str> {
+        let (bytes, tail) = self.0.split_first_chunk().ok_or("truncated TRREC1")?;
+        self.0 = tail;
+        Ok(*bytes)
+    }
+
+    fn u16(&mut self) -> Result<u16, &'static str> {
+        Ok(u16::from_le_bytes(self.take()?))
+    }
+
+    fn i32(&mut self) -> Result<i32, &'static str> {
+        Ok(i32::from_le_bytes(self.take()?))
+    }
+
+    fn item(&mut self) -> Result<ItemId, &'static str> {
+        let id = self.u16()?;
+        if id == 0 {
+            return Err("empty item in TRREC1");
+        }
+        ItemId::new(id).map_err(|_| "invalid TRREC1 item ID")
+    }
+
+    fn stack(&mut self) -> Result<Ingredient, &'static str> {
+        let item = self.item()?;
+        let count = self.u16()?;
+        if count == 0 {
+            return Err("zero TRREC1 stack");
+        }
+        Ok(Ingredient::new(item, count))
+    }
+
+    fn list<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<T, &'static str>,
+    ) -> Result<Vec<T>, &'static str> {
+        let [count] = self.take()?;
+        (0..count).map(|_| read(self)).collect()
+    }
+
+    // Bound both the allocation and the number of distinct registry slots.
+    fn count(&mut self, min_bytes: usize) -> Result<usize, &'static str> {
+        let count = u32::from_le_bytes(self.take()?) as usize;
+        if count > usize::from(u16::MAX) + 1 || count > self.0.len() / min_bytes {
+            return Err("invalid TRREC1 record count");
+        }
+        Ok(count)
+    }
+}
+
+impl VanillaRecipeBook {
+    const MAGIC: [u8; 8] = *b"TRREC1\0\0";
+
+    pub fn release(&self) -> i32 {
+        tr_core::CUR_RELEASE
+    }
+
+    pub fn groups(&self) -> &[VanillaRecipeGroup] {
+        &self.groups
+    }
+
+    pub fn recipes(&self) -> &[VanillaRecipe] {
+        &self.recipes
+    }
+
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = RecipeReader(bytes);
+        if r.take()? != Self::MAGIC {
+            return Err("invalid TRREC1 magic");
+        }
+        if r.i32()? != tr_core::CUR_RELEASE {
+            return Err("unsupported TRREC1 release");
+        }
+        let count = r.count(10)?;
+        let mut groups = Vec::with_capacity(count);
+        let mut ids = BTreeSet::new();
+        for _ in 0..count {
+            let id = r.i32()?;
+            if !ids.insert(id) {
+                return Err("duplicate TRREC1 group ID");
+            }
+            let decraft_item_id = r.item()?;
+            let valid_items = (0..r.u16()?)
+                .map(|_| r.item())
+                .collect::<Result<Vec<_>, _>>()?;
+            if !valid_items.contains(&decraft_item_id) {
+                return Err("invalid TRREC1 group decraft item");
+            }
+            groups.push(VanillaRecipeGroup {
+                id,
+                decraft_item_id,
+                valid_items,
+            });
+        }
+        let count = r.count(12)?;
+        let mut recipes = Vec::with_capacity(count);
+        let mut recipe_ids = BTreeSet::new();
+        for _ in 0..count {
+            let id = r.u16()?;
+            if !recipe_ids.insert(id) {
+                return Err("duplicate TRREC1 recipe ID");
+            }
+            let output = r.stack()?;
+            let required_tiles =
+                r.list(|r| TileId::new(r.u16()?).map_err(|_| "invalid TRREC1 tile ID"))?;
+            let ingredients = r.list(RecipeReader::stack)?;
+            let accepted_groups = r.list(RecipeReader::i32)?;
+            if accepted_groups.iter().any(|id| !ids.contains(id)) {
+                return Err("unknown TRREC1 recipe group");
+            }
+            let flags = VanillaRecipeFlags(r.u16()?);
+            if flags.bits() >> 11 != 0 {
+                return Err("reserved TRREC1 flag set");
+            }
+            let custom_shimmer_results = r.list(RecipeReader::stack)?;
+            recipes.push(VanillaRecipe {
+                id,
+                create_item: output.item_id,
+                create_stack: output.count,
+                required_tiles,
+                ingredients,
+                accepted_groups,
+                flags,
+                custom_shimmer_results,
+            });
+        }
+        if !r.0.is_empty() {
+            return Err("trailing TRREC1 bytes");
+        }
+        Ok(Self { groups, recipes })
+    }
+
+    pub fn encode_binary(&self) -> Vec<u8> {
+        fn stacks(out: &mut Vec<u8>, items: &[Ingredient]) {
+            out.push(items.len() as u8);
+            for item in items {
+                out.extend(item.item_id.get().to_le_bytes());
+                out.extend(item.count.to_le_bytes());
+            }
+        }
+
+        let mut out = Self::MAGIC.to_vec();
+        out.extend(self.release().to_le_bytes());
+        out.extend((self.groups.len() as u32).to_le_bytes());
+        for group in &self.groups {
+            out.extend(group.id.to_le_bytes());
+            out.extend(group.decraft_item_id.get().to_le_bytes());
+            out.extend((group.valid_items.len() as u16).to_le_bytes());
+            for item in &group.valid_items {
+                out.extend(item.get().to_le_bytes());
+            }
+        }
+        out.extend((self.recipes.len() as u32).to_le_bytes());
+        for recipe in &self.recipes {
+            out.extend(recipe.id.to_le_bytes());
+            out.extend(recipe.create_item.get().to_le_bytes());
+            out.extend(recipe.create_stack.to_le_bytes());
+            out.push(recipe.required_tiles.len() as u8);
+            for tile in &recipe.required_tiles {
+                out.extend(tile.get().to_le_bytes());
+            }
+            stacks(&mut out, &recipe.ingredients);
+            out.push(recipe.accepted_groups.len() as u8);
+            for id in &recipe.accepted_groups {
+                out.extend(id.to_le_bytes());
+            }
+            out.extend(recipe.flags.bits().to_le_bytes());
+            stacks(&mut out, &recipe.custom_shimmer_results);
+        }
+        out
+    }
+
+    // Some exported recipes declare groups that match no ingredient.
+    // Only an actual member can be substituted or normalized for decrafting.
+    fn group_for(&self, recipe: &VanillaRecipe, item: ItemId) -> Option<&VanillaRecipeGroup> {
+        recipe.accepted_groups.iter().find_map(|id| {
+            self.groups
+                .iter()
+                .find(|g| g.id == *id && g.valid_items.contains(&item))
+        })
+    }
+
+    /// First eligible recipe in file order, and its results for one output batch.
+    /// The caller can use create_stack to scale whole batches.
+    pub fn shimmer_decraft(&self, item: ItemId) -> Option<(&VanillaRecipe, Vec<Ingredient>)> {
+        let recipe = self.recipes.iter().find(|r| {
+            r.create_item == item
+                && !r.flags.contains(VanillaRecipeFlags::NOT_DECRAFTABLE)
+                && !(r.ingredients.is_empty() && r.custom_shimmer_results.is_empty())
+        })?;
+        let mut results = recipe.custom_shimmer_results.clone();
+        if results.is_empty() {
+            results = recipe.ingredients.clone();
+            for ingredient in &mut results {
+                if let Some(group) = self.group_for(recipe, ingredient.item_id) {
+                    ingredient.item_id = group.decraft_item_id;
+                }
+            }
+        }
+        Some((recipe, results))
+    }
+}
+
 /// Data-driven recipe catalog with optional recipe-group bindings.
 #[derive(Clone, Debug, Default)]
 pub struct RecipeRegistry {
     recipes: Vec<Recipe>,
     groups: Vec<RecipeGroup>,
     group_bindings: Vec<Vec<(usize, u16)>>,
+    vanilla_flags: Vec<VanillaRecipeFlags>,
 }
 
 impl RecipeRegistry {
@@ -379,11 +654,46 @@ impl RecipeRegistry {
         Self::default()
     }
 
+    /// Import the book in wire order. Release 329 group IDs fit the registry's
+    /// u16 space. For wider signed IDs, use the group indices consistently.
+    pub fn from_vanilla_book(book: &VanillaRecipeBook) -> Self {
+        let mut registry = Self::new();
+        let use_indices = book.groups.iter().any(|g| u16::try_from(g.id).is_err());
+        let mut ids = BTreeMap::new();
+        for (index, group) in book.groups.iter().enumerate() {
+            let id = if use_indices {
+                index as u16
+            } else {
+                group.id as u16
+            };
+            ids.insert(group.id, id);
+            registry.register_group(RecipeGroup::new(id, "", group.valid_items.clone()));
+        }
+        for row in &book.recipes {
+            let flags = row.flags;
+            let mut recipe = Recipe::new(u32::from(row.id), row.create_item, row.create_stack)
+                .with_required_tiles(row.required_tiles.clone())
+                .with_ingredients(row.ingredients.clone())
+                .with_liquids(LiquidRequirement::from_bits((flags.bits() & 7) as u8));
+            recipe.need_snow_biome = flags.contains(VanillaRecipeFlags::NEED_SNOW_BIOME);
+            recipe.need_graveyard = flags.contains(VanillaRecipeFlags::NEED_GRAVEYARD_BIOME);
+            let index = registry.register(recipe);
+            registry.vanilla_flags[index] = flags;
+            for (slot, ingredient) in row.ingredients.iter().enumerate() {
+                if let Some(group) = book.group_for(row, ingredient.item_id) {
+                    registry.group_bindings[index].push((slot, ids[&group.id]));
+                }
+            }
+        }
+        registry
+    }
+
     /// Register a recipe and return its index in the catalog.
     pub fn register(&mut self, recipe: Recipe) -> usize {
         let index = self.recipes.len();
         self.recipes.push(recipe);
         self.group_bindings.push(Vec::new());
+        self.vanilla_flags.push(VanillaRecipeFlags::default());
         index
     }
 
@@ -449,13 +759,18 @@ impl RecipeRegistry {
         source: &dyn ItemSource,
         env: &CraftingEnvironment,
     ) -> Vec<usize> {
-        let mut available = Vec::new();
-        for index in 0..self.recipes.len() {
-            if self.can_craft(index, source, env) {
-                available.push(index);
-            }
-        }
-        available
+        self.available_recipes_with_conditions(source, env, VanillaCraftingConditions::default())
+    }
+
+    pub fn available_recipes_with_conditions(
+        &self,
+        source: &dyn ItemSource,
+        env: &CraftingEnvironment,
+        conditions: VanillaCraftingConditions,
+    ) -> Vec<usize> {
+        (0..self.len())
+            .filter(|&index| self.can_craft_with_conditions(index, source, env, conditions))
+            .collect()
     }
 
     /// Whether a recipe can be crafted without consuming any items.
@@ -465,10 +780,23 @@ impl RecipeRegistry {
         source: &dyn ItemSource,
         env: &CraftingEnvironment,
     ) -> bool {
-        let Some(recipe) = self.recipes.get(recipe_index) else {
-            return false;
-        };
-        recipe.environment_matches(env) && self.plan_craft(recipe_index, source).is_some()
+        self.can_craft_with_conditions(
+            recipe_index,
+            source,
+            env,
+            VanillaCraftingConditions::default(),
+        )
+    }
+
+    pub fn can_craft_with_conditions(
+        &self,
+        recipe_index: usize,
+        source: &dyn ItemSource,
+        env: &CraftingEnvironment,
+        conditions: VanillaCraftingConditions,
+    ) -> bool {
+        self.plan_craft(recipe_index, source, env, conditions)
+            .is_some()
     }
 
     /// Craft a recipe, atomically consuming all ingredients on success.
@@ -482,11 +810,23 @@ impl RecipeRegistry {
         source: &mut dyn ItemSource,
         env: &CraftingEnvironment,
     ) -> Option<(ItemId, u16)> {
-        let recipe = self.recipes.get(recipe_index)?;
-        if !recipe.environment_matches(env) {
-            return None;
-        }
-        let plan = self.plan_craft(recipe_index, &*source)?;
+        self.craft_with_conditions(
+            recipe_index,
+            source,
+            env,
+            VanillaCraftingConditions::default(),
+        )
+    }
+
+    pub fn craft_with_conditions(
+        &self,
+        recipe_index: usize,
+        source: &mut dyn ItemSource,
+        env: &CraftingEnvironment,
+        conditions: VanillaCraftingConditions,
+    ) -> Option<(ItemId, u16)> {
+        let plan = self.plan_craft(recipe_index, source, env, conditions)?;
+        let recipe = &self.recipes[recipe_index];
         for (item_id, count) in plan {
             if count > 0 && !source.consume_item(item_id, count) {
                 return None;
@@ -500,8 +840,14 @@ impl RecipeRegistry {
         &self,
         recipe_index: usize,
         source: &dyn ItemSource,
+        env: &CraftingEnvironment,
+        conditions: VanillaCraftingConditions,
     ) -> Option<Vec<(ItemId, u32)>> {
         let recipe = self.recipes.get(recipe_index)?;
+        if !self.vanilla_flags[recipe_index].permits(conditions) || !recipe.environment_matches(env)
+        {
+            return None;
+        }
         let bindings = self.group_bindings.get(recipe_index)?;
 
         let mut group_for: Vec<Option<&RecipeGroup>> = vec![None; recipe.ingredients.len()];
@@ -1226,5 +1572,182 @@ mod tests {
             Some((item(15), 1))
         );
         assert_eq!(inventory.count(item(704)), 0);
+    }
+
+    // Hand-written wire fixture with a wide signed group ID, two stations,
+    // a pooled ingredient, one fixed ingredient, and an explicit shimmer result.
+    const BOOK: &[u8] = &[
+        b'T', b'R', b'R', b'E', b'C', b'1', 0, 0, 73, 1, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 12, 0, 2, 0,
+        11, 0, 12, 0, 1, 0, 0, 0, 7, 0, 90, 1, 3, 0, 2, 0, 0, 11, 1, 2, 11, 0, 4, 0, 13, 0, 1, 0,
+        1, 1, 0, 2, 0, 255, 3, 1, 15, 0, 2, 0,
+    ];
+
+    #[test]
+    fn trrec1_wire_layout_and_errors() {
+        let book = VanillaRecipeBook::decode_binary(BOOK).unwrap();
+        assert_eq!(book.release(), 329);
+        assert_eq!(book.groups()[0].id, 131073);
+        let recipe = &book.recipes()[0];
+        assert_eq!(
+            (recipe.id, recipe.create_item, recipe.create_stack),
+            (7, item(346), 3)
+        );
+        assert_eq!(recipe.required_tiles, [tile(0), tile(267)]);
+        assert_eq!(recipe.flags.bits(), 1023);
+        assert!(recipe.flags.contains(VanillaRecipeFlags::ALCHEMY));
+        assert_eq!(book.encode_binary(), BOOK);
+        for end in 0..BOOK.len() {
+            assert!(
+                VanillaRecipeBook::decode_binary(&BOOK[..end]).is_err(),
+                "{end}"
+            );
+        }
+        let mut trailing = BOOK.to_vec();
+        trailing.push(0);
+        assert!(VanillaRecipeBook::decode_binary(&trailing).is_err());
+        for (index, value) in [
+            (5, b'2'),
+            (8, 0),
+            (15, 255),
+            (20, 15),
+            (22, 0),
+            (27, 255),
+            (31, 255),
+            (35, 255),
+            (36, 0),
+            (38, 255),
+            (42, 255),
+            (44, 0),
+            (46, 0),
+            (53, 0),
+            (58, 8),
+            (59, 255),
+            (62, 0),
+        ] {
+            let mut bytes = BOOK.to_vec();
+            bytes[index] = value;
+            assert!(VanillaRecipeBook::decode_binary(&bytes).is_err(), "{index}");
+        }
+        let mut duplicate = BOOK.to_vec();
+        duplicate[28] = 2;
+        duplicate.extend_from_slice(&BOOK[32..]);
+        assert!(VanillaRecipeBook::decode_binary(&duplicate).is_err());
+    }
+
+    #[test]
+    fn trrec1_gates_apply_to_queries_and_consumption() {
+        let book = VanillaRecipeBook::decode_binary(BOOK).unwrap();
+        let registry = RecipeRegistry::from_vanilla_book(&book);
+        let mut stock = TestInventory::default()
+            .with(item(11), 1)
+            .with(item(12), 3)
+            .with(item(13), 1);
+        let env = CraftingEnvironment {
+            nearby_tiles: vec![tile(0), tile(267)],
+            nearby_liquids: 7,
+            in_snow_biome: true,
+            in_graveyard: true,
+        };
+        let all = VanillaCraftingConditions {
+            torch_gods_favor: true,
+            mechdusa: true,
+            crimson: true,
+            corruption: true,
+        };
+        assert!(registry.available_recipes(&stock, &env).is_empty());
+        for conditions in [
+            VanillaCraftingConditions {
+                torch_gods_favor: false,
+                ..all
+            },
+            VanillaCraftingConditions {
+                mechdusa: false,
+                ..all
+            },
+            VanillaCraftingConditions {
+                crimson: false,
+                ..all
+            },
+            VanillaCraftingConditions {
+                corruption: false,
+                ..all
+            },
+        ] {
+            assert_eq!(
+                registry.craft_with_conditions(0, &mut stock, &env, conditions),
+                None
+            );
+        }
+        for missing in [
+            CraftingEnvironment {
+                nearby_tiles: vec![tile(0)],
+                ..env.clone()
+            },
+            CraftingEnvironment {
+                in_snow_biome: false,
+                ..env.clone()
+            },
+            CraftingEnvironment {
+                in_graveyard: false,
+                ..env.clone()
+            },
+            CraftingEnvironment {
+                nearby_liquids: 6,
+                ..env.clone()
+            },
+            CraftingEnvironment {
+                nearby_liquids: 5,
+                ..env.clone()
+            },
+            CraftingEnvironment {
+                nearby_liquids: 3,
+                ..env.clone()
+            },
+        ] {
+            assert!(!registry.can_craft_with_conditions(0, &stock, &missing, all));
+        }
+        assert_eq!(
+            registry.available_recipes_with_conditions(&stock, &env, all),
+            [0]
+        );
+        assert_eq!(
+            registry.craft_with_conditions(0, &mut stock, &env, all),
+            Some((item(346), 3))
+        );
+        assert!(stock.items.is_empty());
+    }
+
+    #[test]
+    fn trrec1_shimmer_prefers_custom_then_group_default_and_skips_disabled() {
+        let mut book = VanillaRecipeBook::decode_binary(BOOK).unwrap();
+        let output = item(346);
+        assert_eq!(
+            book.shimmer_decraft(output).unwrap().1,
+            ingredients(&[(15, 2)])
+        );
+        book.recipes[0].custom_shimmer_results.clear();
+        assert_eq!(
+            book.shimmer_decraft(output).unwrap().1,
+            ingredients(&[(12, 4), (13, 1)])
+        );
+        book.recipes[0].flags = VanillaRecipeFlags::NOT_DECRAFTABLE;
+        assert_eq!(book.shimmer_decraft(output), None);
+        let mut alternative = book.recipes[0].clone();
+        alternative.id += 1;
+        alternative.flags = VanillaRecipeFlags::default();
+        alternative.ingredients = ingredients(&[(13, 2)]);
+        book.recipes.push(alternative);
+        let book = VanillaRecipeBook::decode_binary(&book.encode_binary()).unwrap();
+        assert_eq!(
+            book.shimmer_decraft(output).unwrap().1,
+            ingredients(&[(13, 2)])
+        );
+        let registry = RecipeRegistry::from_vanilla_book(&book);
+        let env = CraftingEnvironment {
+            nearby_tiles: vec![tile(0), tile(267)],
+            ..Default::default()
+        };
+        let stock = TestInventory::default().with(item(12), 2);
+        assert!(!registry.can_craft(1, &stock, &env));
     }
 }

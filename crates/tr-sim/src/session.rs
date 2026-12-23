@@ -7,24 +7,39 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use tr_core::{IVec2, ItemId, ProjId, TileId, Vec2};
+use tr_core::{IVec2, ItemId, ProjId, Rect, TileId, Vec2, WallId};
 
+use crate::bosses::{BossEncounter, BossKind, BossPhase, BossProjectileSpawn};
+use crate::catalog::{GameCatalog, ItemDef, ProjDef, TileDef, UseStyle};
 use crate::combat::{
     BuffSet, DamageClass, DefenderStats, DifficultyMode, HitRequest, Vitals, resolve_hit,
 };
-use crate::events::{WorldEventNotice, WorldEvents};
+use crate::events::{BossProgression, WorldEventNotice, WorldEvents};
 use crate::framing;
 use crate::inventory::{ItemStack, PlayerInventory};
-use crate::lighting::{DefaultLightEmitter, LightConfig, LightGrid, RgbLight};
+use crate::lighting::{
+    DefaultLightEmitter, LAVA_LIGHT, LightConfig, LightEmitter, LightGrid, RgbLight, SHIMMER_LIGHT,
+    TORCH_LIGHT,
+};
 use crate::liquids::{LiquidSim, LiquidStepStats};
 use crate::npc::{NpcPool, TargetInfo};
-use crate::physics::{DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, step_body};
+use crate::physics::{
+    DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, TileCollider, TileCollisionKind,
+    step_body,
+};
+use crate::player::{MAX_WORLD_ITEMS, WorldItemPool};
 use crate::projectile::{
     ProjAiStyle, Projectile, ProjectileHitEvent, ProjectileHitKind, ProjectilePool,
 };
 use crate::recipes::{CraftingEnvironment, ItemSource, RecipeRegistry};
-use crate::tiles::{TILE_SIZE_F32, WorldTiles};
+use crate::shimmer::{ShimmerOutcome, ShimmerTable, resolve_item_shimmer};
+use crate::tiles::{LiquidKind, TILE_SIZE_F32, TileCell, WorldTiles};
+use crate::town::{DefaultHousingClassifier, HousingError, HousingReport, validate_housing};
+use crate::wiring::{WireColor, WireEvent, WiringEngine};
 use crate::worldgen::GeneratedWorld;
+
+/// Alias for the boss encounter identifier used by [`GameSession::spawn_boss`].
+pub type BossId = BossKind;
 
 /// Number of item slots in a standard chest.
 pub const CHEST_SLOTS: usize = 40;
@@ -54,6 +69,7 @@ const ITEM_COPPER_PICKAXE: u16 = 3509;
 const STARTER_LIFE: i32 = 100;
 const STARTER_MANA: i32 = 20;
 const STARTER_TORCHES: u16 = 20;
+const WORLD_ITEM_SIZE: f32 = 12.0;
 
 /// One placed chest with its position, name, and item slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +204,18 @@ pub struct GameSession {
     pub chests: Vec<ChestData>,
     /// Placed signs.
     pub signs: Vec<SignData>,
+    /// Loaded immutable catalog for data-driven item and tile behavior.
+    pub catalog: Option<GameCatalog>,
+    /// Dropped items in the world with gravity, merging, magnetism, and pickup.
+    pub dropped_items: WorldItemPool,
+    /// Wire propagation engine and mechanism registry.
+    pub wiring: WiringEngine,
+    /// Shimmer transmutation and decrafting table.
+    pub shimmer: ShimmerTable,
+    /// Active boss encounter, if any.
+    pub active_boss: Option<BossEncounter>,
     rng_seed: u64,
+    item_use_cooldown: u16,
 }
 
 struct InventoryItemSource<'a> {
@@ -253,19 +280,76 @@ impl GameSession {
             recipes: RecipeRegistry::starter_vanilla_recipes(),
             chests: Vec::new(),
             signs: Vec::new(),
+            catalog: None,
+            dropped_items: WorldItemPool::new(),
+            wiring: WiringEngine::new(),
+            shimmer: ShimmerTable::vanilla_defaults(),
+            active_boss: None,
             rng_seed: 0,
+            item_use_cooldown: 0,
         };
         session.recompute_light();
         session
+    }
+
+    /// Attach a loaded catalog and return the updated session.
+    pub fn with_catalog(mut self, catalog: GameCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Attach or replace the loaded catalog on an existing session.
+    pub fn set_catalog(&mut self, catalog: GameCatalog) {
+        self.catalog = Some(catalog);
+    }
+
+    /// Borrow the currently loaded catalog, if any.
+    pub fn catalog(&self) -> Option<&GameCatalog> {
+        self.catalog.as_ref()
+    }
+
+    /// Trigger a wire pulse from `origin` for `color`, returning emitted events.
+    pub fn trigger_wire(&mut self, origin: IVec2, color: WireColor) -> Vec<WireEvent> {
+        self.wiring
+            .trip_wire(&mut self.world, origin, color, self.tick)
+    }
+
+    /// Validate Terraria-style town NPC housing at `tile`.
+    ///
+    /// Successful reports carry the flooded interior and home tile. Failures
+    /// are represented as an invalid report; use [`HousingReport::is_ok`],
+    /// [`HousingReport::unwrap`], or [`HousingReport::err`] to inspect them.
+    pub fn check_housing(&self, tile: IVec2) -> HousingReport {
+        match validate_housing(&self.world, tile, &DefaultHousingClassifier::new()) {
+            Ok(report) => report,
+            Err(error) => housing_error_report(error, tile),
+        }
+    }
+
+    /// Spawn a boss encounter anchored at the local player.
+    ///
+    /// Returns `false` while another boss encounter is still alive.
+    pub fn spawn_boss(&mut self, boss: BossId) -> bool {
+        if self
+            .active_boss
+            .as_ref()
+            .is_some_and(|encounter| encounter.phase.is_alive())
+        {
+            return false;
+        }
+        let anchor = player_center(&self.player);
+        self.active_boss = Some(BossEncounter::spawn(boss, anchor, 1.0));
+        true
     }
 
     /// Advance the session by one 60 Hz deterministic tick.
     pub fn step(&mut self, input: SessionInput) -> SessionTickSummary {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        self.item_use_cooldown = self.item_use_cooldown.saturating_sub(1);
 
         // 1. Advance world clock, weather, and events.
-        let event_notices = self.events.tick(
+        let mut event_notices = self.events.tick(
             1.0,
             self.rng_seed.wrapping_add(tick.wrapping_mul(0x9E37_79B9)),
         );
@@ -293,18 +377,23 @@ impl GameSession {
             None
         };
 
-        // 4. Projectile use, NPCs, projectile stepping, and combat hits.
+        // 4. Projectile use, bosses, NPCs, projectile stepping, and combat hits.
         if let Some((proj_id, aim_or_velocity, damage)) = input.use_projectile {
             self.spawn_player_projectile(proj_id, aim_or_velocity, damage);
         }
+        event_notices.extend(self.step_boss());
         self.step_npcs_and_projectiles();
 
-        // 5. Cellular liquids.
+        // 5. Cellular liquids and wire timers.
         let liquid_stats: LiquidStepStats = self
             .liquids
             .step(&mut self.world, MAX_LIQUID_UPDATES_PER_TICK);
+        let _ = self.wiring.tick_timers(&mut self.world, tick);
 
-        // 6. Windowed lighting around the player camera.
+        // 6. Dropped item physics, shimmer conversion, merging, and pickup.
+        self.step_dropped_items();
+
+        // 7. Windowed lighting around the player camera.
         self.recompute_light();
 
         SessionTickSummary {
@@ -331,14 +420,25 @@ impl GameSession {
         }
 
         let params = PhysicsParams::default();
-        let collider = DefaultTileCollider;
-        step_body(
-            &mut self.player.body,
-            &self.world,
-            &collider,
-            &params,
-            move_input,
-        );
+        if let Some(catalog) = self.catalog.as_ref() {
+            let collider = CatalogTileCollider { catalog };
+            step_body(
+                &mut self.player.body,
+                &self.world,
+                &collider,
+                &params,
+                move_input,
+            );
+        } else {
+            let collider = DefaultTileCollider;
+            step_body(
+                &mut self.player.body,
+                &self.world,
+                &collider,
+                &params,
+                move_input,
+            );
+        }
         let moving = move_input.move_x != 0.0 || self.player.body.velocity.x.abs() > 0.01;
         self.player.vitals.step_regen(moving, &self.player.buffs);
         self.player.buffs.tick_all();
@@ -364,19 +464,77 @@ impl GameSession {
         if !self.world.in_bounds(pos) {
             return false;
         }
-        let has_tile = self
-            .world
-            .get(pos)
-            .is_some_and(|cell| cell.active.is_some());
-        if !has_tile || !self.world.clear_tile(pos) {
+        let Some(tile_id) = self.world.get(pos).and_then(|cell| cell.active) else {
+            return false;
+        };
+        let tile_def = self.tile_def(tile_id);
+        let drop_item = tile_def.and_then(|def| def.drop_item);
+        if self.catalog.is_some()
+            && let Some(def) = tile_def
+        {
+            let powers = self.selected_tool_powers();
+            let power = if def.solid {
+                powers.pick
+            } else {
+                powers.pick.max(powers.axe).max(powers.hammer)
+            };
+            let required = f32::from(def.min_pick) + def.mine_resist;
+            if f32::from(power) < required {
+                return false;
+            }
+        }
+        if !self.world.clear_tile(pos) {
             return false;
         }
         framing::reframe_with_neighbors(&mut self.world, pos);
         enqueue_liquid_neighbors(&mut self.liquids, &self.world, pos);
+        if let Some(item_id) = drop_item {
+            let drop_pos = Vec2::new(pos.x as f32 * TILE_SIZE_F32, pos.y as f32 * TILE_SIZE_F32);
+            let velocity = Vec2::new(0.0, -2.0);
+            let _ = self.spawn_dropped_count(drop_pos, velocity, item_id, 1);
+        }
         true
     }
 
     fn place_tile(&mut self, pos: IVec2, tile: TileId) -> bool {
+        if !self.world.in_bounds(pos) {
+            return false;
+        }
+        if self
+            .world
+            .get(pos)
+            .is_some_and(|cell| cell.active.is_some())
+        {
+            return false;
+        }
+        let consumed_item = if self.catalog.is_some() {
+            if self.tile_def(tile).is_none() {
+                return false;
+            }
+            let Some(item_id) = self.find_place_item_for_tile(tile) else {
+                return false;
+            };
+            if self.player.inventory.count_item(item_id) == 0 {
+                return false;
+            }
+            Some(item_id)
+        } else {
+            None
+        };
+        if !self.place_tile_raw(pos, tile) {
+            return false;
+        }
+        if let Some(item_id) = consumed_item
+            && !self.player.inventory.consume_item(item_id, 1)
+        {
+            let _ = self.world.clear_tile(pos);
+            framing::reframe_with_neighbors(&mut self.world, pos);
+            return false;
+        }
+        true
+    }
+
+    fn place_tile_raw(&mut self, pos: IVec2, tile: TileId) -> bool {
         if !self.world.in_bounds(pos) {
             return false;
         }
@@ -396,6 +554,205 @@ impl GameSession {
         true
     }
 
+    /// Place a wall tile directly, consuming a matching catalog wall item.
+    pub fn place_wall(&mut self, pos: IVec2, wall: WallId) -> bool {
+        if !self.world.in_bounds(pos) {
+            return false;
+        }
+        if self.world.get(pos).is_some_and(|cell| cell.wall.is_some()) {
+            return false;
+        }
+        let consumed_item = if self.catalog.is_some() {
+            let Some(item_id) = self.find_place_item_for_wall(wall) else {
+                return false;
+            };
+            if self.player.inventory.count_item(item_id) == 0 {
+                return false;
+            }
+            Some(item_id)
+        } else {
+            None
+        };
+        if !self.world.set_wall(pos, Some(wall)) {
+            return false;
+        }
+        if let Some(item_id) = consumed_item
+            && !self.player.inventory.consume_item(item_id, 1)
+        {
+            let _ = self.world.set_wall(pos, None);
+            return false;
+        }
+        true
+    }
+
+    /// Use an item according to its catalog definition, aiming in world pixels
+    /// or with a unit direction vector.
+    pub fn use_item(&mut self, item_id: ItemId, aim: Vec2) -> bool {
+        if !self.player.alive || self.item_use_cooldown > 0 {
+            return false;
+        }
+        let Some(def) = self.item_def(item_id) else {
+            return false;
+        };
+        let has_item = self.player.inventory.count_item(item_id) > 0;
+        if def.consumable && !has_item {
+            return false;
+        }
+        let center = player_center(&self.player);
+        let mut used = false;
+        let mut consume = def.consumable;
+
+        if let Some(tile) = def.create_tile {
+            let target = resolve_item_target_tile(&self.player, aim);
+            if self.place_tile_raw(target, tile) {
+                if has_item {
+                    let _ = self.player.inventory.consume_item(item_id, 1);
+                }
+                used = true;
+            }
+            consume = false;
+        } else if let Some(wall) = def.create_wall {
+            let target = resolve_item_target_tile(&self.player, aim);
+            if self.world.in_bounds(target)
+                && self
+                    .world
+                    .get(target)
+                    .is_some_and(|cell| cell.wall.is_none())
+                && self.world.set_wall(target, Some(wall))
+            {
+                if has_item {
+                    let _ = self.player.inventory.consume_item(item_id, 1);
+                }
+                used = true;
+            }
+            consume = false;
+        } else if def.heal_life > 0 || def.heal_mana > 0 || def.buff_type.is_some() {
+            if def.heal_life > 0 {
+                self.player.vitals.life =
+                    (self.player.vitals.life + def.heal_life).min(self.player.vitals.max_life);
+            }
+            if def.heal_mana > 0 {
+                self.player.vitals.mana =
+                    (self.player.vitals.mana + def.heal_mana).min(self.player.vitals.max_mana);
+            }
+            if let Some(buff_id) = def.buff_type
+                && def.buff_time > 0
+            {
+                let _ = self.player.buffs.add(buff_id, def.buff_time);
+            }
+            used = true;
+        } else if let Some(proj_id) = def.shoot {
+            let mana_cost = i32::from(def.mana);
+            if mana_cost > 0 {
+                if self.player.vitals.mana < mana_cost {
+                    return false;
+                }
+                self.player.vitals.mana -= mana_cost;
+                self.player.vitals.on_mana_used();
+            }
+            let direction = resolve_aim_direction(center, aim, &self.player);
+            let speed = if def.shoot_speed > 0.0 {
+                def.shoot_speed
+            } else {
+                8.0
+            };
+            let velocity = Vec2::new(direction.x * speed, direction.y * speed);
+            let proj_def = self.proj_def(proj_id);
+            let mut projectile = Projectile::new(
+                proj_id,
+                ProjAiStyle::Bullet,
+                0,
+                Vec2::new(center.x - 4.0, center.y - 4.0),
+                velocity,
+                def.damage.max(1),
+            );
+            projectile.knockback = def.knockback;
+            if let Some(proj) = proj_def {
+                projectile.width = proj.width;
+                projectile.height = proj.height;
+                projectile.penetrate = proj.penetrate;
+                projectile.time_left = proj.time_left;
+                projectile.tile_collide = proj.tile_collide;
+            }
+            projectile.friendly = true;
+            projectile.hostile = false;
+            let _ = self.projectiles.spawn(projectile);
+            used = true;
+        } else if def.damage > 0 {
+            used = self.melee_strike(&def);
+        }
+
+        if !used {
+            return false;
+        }
+        if consume && has_item {
+            let _ = self.player.inventory.consume_item(item_id, 1);
+        }
+        self.item_use_cooldown = def.use_time;
+        true
+    }
+
+    /// Alias for [`Self::use_item`].
+    pub fn use_item_at(&mut self, item_id: ItemId, aim: Vec2) -> bool {
+        self.use_item(item_id, aim)
+    }
+
+    /// Use the currently selected hotbar item.
+    pub fn use_selected_item(&mut self, aim: Vec2) -> bool {
+        let Some(stack) = self.player.inventory.selected_item().copied() else {
+            return false;
+        };
+        self.use_item(stack.item_id, aim)
+    }
+
+    fn melee_strike(&mut self, def: &ItemDef) -> bool {
+        let center = player_center(&self.player);
+        const REACH_SQ: f32 = 64.0 * 64.0;
+        let mut best: Option<(usize, f32)> = None;
+        for (slot, npc) in self.npcs.slots.iter().enumerate() {
+            if !npc.active || npc.friendly {
+                continue;
+            }
+            let npc_center = npc.center();
+            let dx = npc_center.x - center.x;
+            let dy = npc_center.y - center.y;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= REACH_SQ && best.is_none_or(|(_, best_dist)| dist_sq < best_dist) {
+                best = Some((slot, dist_sq));
+            }
+        }
+        let Some((npc_slot, _)) = best else {
+            return false;
+        };
+        let Some(npc) = self.npcs.get(npc_slot).copied() else {
+            return false;
+        };
+        let direction = if npc.center().x < center.x { -1 } else { 1 };
+        let request = HitRequest {
+            base_damage: def.damage,
+            knockback: def.knockback,
+            crit_chance_pct: def.crit.max(0) as u8,
+            armor_penetration: 0,
+            damage_class: DamageClass::Melee,
+            hit_direction: direction,
+            variance_roll: 0.0,
+            crit_roll: 100,
+        };
+        let defender = DefenderStats {
+            defense: npc.defense,
+            damage_reduction: 0.0,
+            knockback_resist: 0.0,
+            is_player: false,
+            difficulty: DifficultyMode::Classic,
+            immune_ticks: 0,
+        };
+        let Some(hit) = resolve_hit(request, defender) else {
+            return false;
+        };
+        self.apply_npc_hit(npc_slot, hit.final_damage, hit.knockback_velocity);
+        true
+    }
+
     fn craft_recipe(&mut self, recipe_index: usize) -> Option<(ItemId, u16)> {
         let center = player_tile(&self.player);
         let environment =
@@ -407,7 +764,8 @@ impl GameSession {
             self.recipes.craft(recipe_index, &mut source, &environment)
         }?;
         let (item_id, count) = result;
-        let stack = ItemStack::new(item_id, count, max_stack_for_item(item_id));
+        let max_stack = self.max_stack_for(item_id);
+        let stack = ItemStack::new(item_id, count, max_stack);
         let _ = self.player.inventory.pickup_item(stack);
         Some((item_id, count))
     }
@@ -499,10 +857,380 @@ impl GameSession {
         let Some(hit) = resolve_hit(request, defender) else {
             return;
         };
-        self.npcs.apply_damage(npc_slot, hit.final_damage);
-        if let Some(npc_mut) = self.npcs.get_mut(npc_slot) {
-            npc_mut.velocity.x += hit.knockback_velocity.x;
-            npc_mut.velocity.y += hit.knockback_velocity.y;
+        self.apply_npc_hit(npc_slot, hit.final_damage, hit.knockback_velocity);
+    }
+
+    fn apply_npc_hit(&mut self, npc_slot: usize, damage: i32, knockback: Vec2) {
+        let Some(npc) = self.npcs.get(npc_slot).copied() else {
+            return;
+        };
+        if !npc.active {
+            return;
+        }
+        let npc_id = npc.npc_id;
+        let friendly = npc.friendly;
+        let center = npc.center();
+        self.npcs.apply_damage(npc_slot, damage);
+        if let Some(npc_mut) = self.npcs.get_mut(npc_slot)
+            && npc_mut.active
+        {
+            npc_mut.velocity.x += knockback.x;
+            npc_mut.velocity.y += knockback.y;
+        }
+        let died = self
+            .npcs
+            .get(npc_slot)
+            .is_some_and(|npc| !npc.active || npc.life <= 0);
+        if died {
+            self.spawn_npc_drops(npc_id, center, friendly);
+        }
+    }
+
+    fn spawn_npc_drops(&mut self, npc_id: tr_core::NpcId, position: Vec2, friendly: bool) {
+        if friendly {
+            return;
+        }
+        let (drop_raw, count) = match npc_id.get() {
+            1 => (23, 1),
+            2 => (38, 1),
+            5 => (23, 1),
+            13 => (23, 1),
+            raw => (71, 1 + (raw % 3)),
+        };
+        if let Ok(item) = ItemId::new(drop_raw) {
+            let _ = self.spawn_dropped_count(position, Vec2::new(0.0, -2.0), item, count);
+        }
+    }
+
+    fn spawn_dropped_count(
+        &mut self,
+        position: Vec2,
+        velocity: Vec2,
+        item_id: ItemId,
+        count: u16,
+    ) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let max_stack = self.max_stack_for(item_id).max(1);
+        let mut remaining = count;
+        let mut spawned = false;
+        while remaining > 0 {
+            let chunk = remaining.min(max_stack);
+            remaining -= chunk;
+            let stack = ItemStack::new(item_id, chunk, max_stack);
+            if self.dropped_items.spawn(position, velocity, stack) {
+                spawned = true;
+            } else {
+                break;
+            }
+        }
+        spawned
+    }
+
+    fn step_boss(&mut self) -> Vec<WorldEventNotice> {
+        let center = player_center(&self.player);
+        let target_alive = self.player.alive;
+        let is_day = self.events.day_time;
+        let mut shots: Vec<BossProjectileSpawn> = Vec::new();
+        let mut milestone = None;
+        if let Some(boss) = self.active_boss.as_mut() {
+            let was_alive = boss.phase.is_alive();
+            shots = boss.step(center, target_alive, is_day, true);
+            if was_alive && matches!(boss.phase, BossPhase::Defeated) {
+                milestone = boss_milestone(boss.kind);
+            }
+        }
+        for shot in shots {
+            self.spawn_boss_projectile(shot);
+        }
+        if let Some(milestone) = milestone {
+            self.events.defeat_boss(milestone)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn spawn_boss_projectile(&mut self, shot: BossProjectileSpawn) {
+        let mut projectile = Projectile::new(
+            shot.proj_id,
+            ProjAiStyle::Bullet,
+            0,
+            shot.origin,
+            shot.velocity,
+            shot.damage,
+        );
+        projectile.friendly = false;
+        projectile.hostile = true;
+        if let Some(def) = self.proj_def(shot.proj_id) {
+            projectile.width = def.width;
+            projectile.height = def.height;
+            projectile.penetrate = def.penetrate;
+            projectile.time_left = def.time_left;
+            projectile.tile_collide = def.tile_collide;
+        }
+        let _ = self.projectiles.spawn(projectile);
+    }
+
+    fn step_dropped_items(&mut self) {
+        let center = if self.player.alive {
+            player_center(&self.player)
+        } else {
+            Vec2::new(-1.0e9, -1.0e9)
+        };
+        {
+            let Self {
+                dropped_items,
+                world,
+                player,
+                ..
+            } = self;
+            let _ = dropped_items.step(world, center, &mut player.inventory);
+        }
+        self.process_shimmer_items();
+        self.merge_dropped_items();
+    }
+
+    fn process_shimmer_items(&mut self) {
+        let hardmode = self.events.progression.is_hardmode();
+        let moon_lord_downed = self.events.progression.contains(BossProgression::MOON_LORD);
+        let mut conversions: Vec<(usize, ShimmerOutcome)> = Vec::new();
+        for (index, item) in self.dropped_items.items.iter().enumerate() {
+            if !item.active || item.stack.is_empty() {
+                continue;
+            }
+            if !item_in_shimmer(&self.world, item.position) {
+                continue;
+            }
+            let outcome = resolve_item_shimmer(
+                item.stack.item_id,
+                item.stack.stack,
+                hardmode,
+                moon_lord_downed,
+                &self.shimmer,
+                &self.recipes,
+            );
+            if !matches!(outcome, ShimmerOutcome::Unchanged) {
+                conversions.push((index, outcome));
+            }
+        }
+        for (index, outcome) in conversions {
+            match outcome {
+                ShimmerOutcome::Transmuted { output, count } => {
+                    let max_stack = self.max_stack_for(output).max(1);
+                    let first = count.min(max_stack);
+                    let leftover = count - first;
+                    let position = {
+                        let item = &mut self.dropped_items.items[index];
+                        if !item.active {
+                            continue;
+                        }
+                        item.stack = ItemStack::new(output, first, max_stack);
+                        item.velocity = Vec2::new(item.velocity.x * 0.5, -4.5);
+                        item.position
+                    };
+                    if leftover > 0 {
+                        let _ = self.spawn_dropped_count(
+                            position,
+                            Vec2::new(0.0, -4.5),
+                            output,
+                            leftover,
+                        );
+                    }
+                }
+                ShimmerOutcome::Decrafted(outputs) => {
+                    let Some(&(first_id, first_count)) = outputs.first() else {
+                        let item = &mut self.dropped_items.items[index];
+                        item.active = false;
+                        item.stack = ItemStack::default();
+                        item.velocity = Vec2::ZERO;
+                        continue;
+                    };
+                    let max_stack = self.max_stack_for(first_id).max(1);
+                    let first = first_count.min(max_stack);
+                    let leftover = first_count - first;
+                    let position = {
+                        let item = &mut self.dropped_items.items[index];
+                        if !item.active {
+                            continue;
+                        }
+                        item.stack = ItemStack::new(first_id, first, max_stack);
+                        item.velocity = Vec2::new(item.velocity.x * 0.5, -4.5);
+                        item.position
+                    };
+                    if leftover > 0 {
+                        let _ = self.spawn_dropped_count(
+                            position,
+                            Vec2::new(0.0, -4.5),
+                            first_id,
+                            leftover,
+                        );
+                    }
+                    for &(item_id, count) in &outputs[1..] {
+                        let _ = self.spawn_dropped_count(
+                            position,
+                            Vec2::new(0.0, -4.5),
+                            item_id,
+                            count,
+                        );
+                    }
+                }
+                ShimmerOutcome::CoinLuckAdded(_) => {
+                    let item = &mut self.dropped_items.items[index];
+                    item.active = false;
+                    item.stack = ItemStack::default();
+                    item.velocity = Vec2::ZERO;
+                }
+                ShimmerOutcome::Unchanged => {}
+            }
+        }
+    }
+
+    fn merge_dropped_items(&mut self) {
+        const MERGE_RANGE_SQ: f32 = 64.0 * 64.0;
+        for i in 0..MAX_WORLD_ITEMS {
+            if !self.dropped_items.items[i].active {
+                continue;
+            }
+            let pos_i = self.dropped_items.items[i].position;
+            let mut base = self.dropped_items.items[i].stack;
+            if base.is_empty() {
+                let item = &mut self.dropped_items.items[i];
+                item.active = false;
+                item.velocity = Vec2::ZERO;
+                continue;
+            }
+            for item_j in &mut self.dropped_items.items[(i + 1)..MAX_WORLD_ITEMS] {
+                if !item_j.active {
+                    continue;
+                }
+                if !base.can_stack_with(&item_j.stack) {
+                    continue;
+                }
+                let dx = item_j.position.x - pos_i.x;
+                let dy = item_j.position.y - pos_i.y;
+                if dx * dx + dy * dy > MERGE_RANGE_SQ {
+                    continue;
+                }
+                let moved = base.merge_from(&mut item_j.stack);
+                if moved > 0 && item_j.stack.is_empty() {
+                    item_j.active = false;
+                    item_j.velocity = Vec2::ZERO;
+                }
+                if base.stack >= base.max_stack {
+                    break;
+                }
+            }
+            self.dropped_items.items[i].stack = base;
+        }
+    }
+
+    fn item_def(&self, item_id: ItemId) -> Option<ItemDef> {
+        if let Some(catalog) = self.catalog.as_ref()
+            && let Some(def) = catalog.item(item_id)
+        {
+            return Some(*def);
+        }
+        fallback_item_def(item_id)
+    }
+
+    fn tile_def(&self, tile_id: TileId) -> Option<TileDef> {
+        if let Some(catalog) = self.catalog.as_ref()
+            && let Some(def) = catalog.tile(tile_id)
+        {
+            return Some(*def);
+        }
+        fallback_tile_def(tile_id)
+    }
+
+    fn proj_def(&self, proj_id: ProjId) -> Option<ProjDef> {
+        self.catalog
+            .as_ref()
+            .and_then(|catalog| catalog.proj(proj_id).copied())
+    }
+
+    fn max_stack_for(&self, item_id: ItemId) -> u16 {
+        if let Some(def) = self.item_def(item_id)
+            && def.max_stack > 0
+        {
+            return def.max_stack;
+        }
+        max_stack_for_item(item_id)
+    }
+
+    fn find_place_item_for_tile(&self, tile: TileId) -> Option<ItemId> {
+        if let Some(stack) = self.player.inventory.selected_item()
+            && self
+                .item_def(stack.item_id)
+                .is_some_and(|def| def.create_tile == Some(tile))
+        {
+            return Some(stack.item_id);
+        }
+        self.player
+            .inventory
+            .slots
+            .iter()
+            .flatten()
+            .find_map(|stack| {
+                self.item_def(stack.item_id)
+                    .is_some_and(|def| def.create_tile == Some(tile))
+                    .then_some(stack.item_id)
+            })
+    }
+
+    fn find_place_item_for_wall(&self, wall: WallId) -> Option<ItemId> {
+        if let Some(stack) = self.player.inventory.selected_item()
+            && self
+                .item_def(stack.item_id)
+                .is_some_and(|def| def.create_wall == Some(wall))
+        {
+            return Some(stack.item_id);
+        }
+        self.player
+            .inventory
+            .slots
+            .iter()
+            .flatten()
+            .find_map(|stack| {
+                self.item_def(stack.item_id)
+                    .is_some_and(|def| def.create_wall == Some(wall))
+                    .then_some(stack.item_id)
+            })
+    }
+
+    fn selected_tool_powers(&self) -> ToolPowers {
+        let mut selected = ToolPowers::default();
+        let mut best = ToolPowers::default();
+        for stack in self.player.inventory.slots.iter().flatten() {
+            let powers = self
+                .item_def(stack.item_id)
+                .map(|def| ToolPowers {
+                    pick: def.pick,
+                    axe: def.axe,
+                    hammer: def.hammer,
+                })
+                .unwrap_or_default();
+            best.pick = best.pick.max(powers.pick);
+            best.axe = best.axe.max(powers.axe);
+            best.hammer = best.hammer.max(powers.hammer);
+        }
+        if let Some(stack) = self.player.inventory.selected_item() {
+            let powers = self
+                .item_def(stack.item_id)
+                .map(|def| ToolPowers {
+                    pick: def.pick,
+                    axe: def.axe,
+                    hammer: def.hammer,
+                })
+                .unwrap_or_default();
+            if powers.pick > 0 || powers.axe > 0 || powers.hammer > 0 {
+                selected = powers;
+            }
+        }
+        if selected.pick > 0 || selected.axe > 0 || selected.hammer > 0 {
+            selected
+        } else {
+            best
         }
     }
 
@@ -528,13 +1256,25 @@ impl GameSession {
         let count = (width as usize).saturating_mul(height as usize);
         self.light.values.clear();
         self.light.values.resize(count, RgbLight::BLACK);
-        self.light.compute(
-            &self.world,
-            &DefaultLightEmitter,
-            self.sky_color(),
-            self.surface_y,
-            &LightConfig::default(),
-        );
+        let sky_color = self.sky_color();
+        if let Some(catalog) = self.catalog.as_ref() {
+            let emitter = CatalogLightEmitter { catalog };
+            self.light.compute(
+                &self.world,
+                &emitter,
+                sky_color,
+                self.surface_y,
+                &LightConfig::default(),
+            );
+        } else {
+            self.light.compute(
+                &self.world,
+                &DefaultLightEmitter,
+                sky_color,
+                self.surface_y,
+                &LightConfig::default(),
+            );
+        }
     }
 
     fn sky_color(&self) -> RgbLight {
@@ -546,6 +1286,554 @@ impl GameSession {
             RgbLight::new([0.08, 0.10, 0.20])
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToolPowers {
+    pick: u16,
+    axe: u16,
+    hammer: u16,
+}
+
+struct CatalogTileCollider<'a> {
+    catalog: &'a GameCatalog,
+}
+
+impl TileCollider for CatalogTileCollider<'_> {
+    fn collision_kind(&self, id: TileId) -> TileCollisionKind {
+        if id.get() == 19 {
+            return TileCollisionKind::Platform;
+        }
+        match self.catalog.tile(id) {
+            Some(def) if !def.solid => TileCollisionKind::Empty,
+            Some(_) => TileCollisionKind::Solid,
+            None if id.get() == 4 => TileCollisionKind::Empty,
+            None => TileCollisionKind::Solid,
+        }
+    }
+}
+
+struct CatalogLightEmitter<'a> {
+    catalog: &'a GameCatalog,
+}
+
+impl LightEmitter for CatalogLightEmitter<'_> {
+    fn tile_light(&self, cell: &TileCell) -> RgbLight {
+        let mut light = RgbLight::BLACK;
+        if let Some(tile) = cell.active {
+            if let Some(def) = self.catalog.tile(tile) {
+                if def.light_rgb != [0.0, 0.0, 0.0] {
+                    light = light.max_merge(RgbLight::new(def.light_rgb));
+                } else if tile.get() == 4 {
+                    light = light.max_merge(TORCH_LIGHT);
+                }
+            } else if tile.get() == 4 {
+                light = light.max_merge(TORCH_LIGHT);
+            }
+        }
+        match cell.liquid_kind {
+            LiquidKind::Lava => light = light.max_merge(LAVA_LIGHT),
+            LiquidKind::Shimmer => light = light.max_merge(SHIMMER_LIGHT),
+            _ => {}
+        }
+        light
+    }
+
+    fn blocks_light(&self, cell: &TileCell) -> bool {
+        if cell.actuated {
+            return false;
+        }
+        match cell.active {
+            Some(tile) => self
+                .catalog
+                .tile(tile)
+                .map_or(tile.get() != 4, |def| def.block_light),
+            None => false,
+        }
+    }
+}
+
+fn boss_milestone(kind: BossKind) -> Option<BossProgression> {
+    Some(match kind {
+        BossKind::KingSlime => BossProgression::KING_SLIME,
+        BossKind::EyeOfCthulhu => BossProgression::EYE_OF_CTHULHU,
+        BossKind::EaterOfWorlds | BossKind::BrainOfCthulhu => BossProgression::EVIL_BOSS,
+        BossKind::QueenBee => BossProgression::QUEEN_BEE,
+        BossKind::Skeletron => BossProgression::SKELETRON,
+        BossKind::WallOfFlesh => BossProgression::WALL_OF_FLESH,
+        BossKind::TheTwins => BossProgression::TWINS,
+        BossKind::TheDestroyer => BossProgression::DESTROYER,
+        BossKind::SkeletronPrime => BossProgression::SKELETRON_PRIME,
+        BossKind::Plantera => BossProgression::PLANTERA,
+        BossKind::Golem => BossProgression::GOLEM,
+        BossKind::LunaticCultist => BossProgression::LUNATIC_CULTIST,
+        BossKind::CelestialPillars => BossProgression::FOUR_PILLARS,
+        BossKind::MoonLord => BossProgression::MOON_LORD,
+    })
+}
+
+fn item_in_shimmer(world: &WorldTiles, position: Vec2) -> bool {
+    let min_tx = floor_to_i32(position.x / TILE_SIZE_F32);
+    let max_tx = floor_to_i32((position.x + WORLD_ITEM_SIZE - 1e-3) / TILE_SIZE_F32);
+    let min_ty = floor_to_i32(position.y / TILE_SIZE_F32);
+    let max_ty = floor_to_i32((position.y + WORLD_ITEM_SIZE - 1e-3) / TILE_SIZE_F32);
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            if world.get(IVec2::new(tx, ty)).is_some_and(|cell| {
+                cell.liquid_kind == LiquidKind::Shimmer && cell.liquid_amount > 0
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_aim_direction(center: Vec2, aim: Vec2, player: &SessionPlayer) -> Vec2 {
+    if aim.x.is_finite() && aim.y.is_finite() {
+        let max_component = aim.x.abs().max(aim.y.abs());
+        if max_component > 0.0 && max_component <= 1.0 {
+            return Vec2::new(aim.x / max_component, aim.y / max_component);
+        }
+        let dx = aim.x - center.x;
+        let dy = aim.y - center.y;
+        let max_delta = dx.abs().max(dy.abs());
+        if max_delta > 0.01 {
+            return Vec2::new(dx / max_delta, dy / max_delta);
+        }
+    }
+    let direction = if player.body.velocity.x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    Vec2::new(direction, 0.0)
+}
+
+fn resolve_item_target_tile(player: &SessionPlayer, aim: Vec2) -> IVec2 {
+    if aim.x.is_finite() && aim.y.is_finite() {
+        let max_component = aim.x.abs().max(aim.y.abs());
+        if max_component > 1.5 {
+            return IVec2::new(
+                floor_to_i32(aim.x / TILE_SIZE_F32),
+                floor_to_i32(aim.y / TILE_SIZE_F32),
+            );
+        }
+    }
+    let center = player_tile(player);
+    let direction = if aim.x < 0.0 {
+        -1
+    } else if aim.x > 0.0 {
+        1
+    } else if player.body.velocity.x < 0.0 {
+        -1
+    } else {
+        1
+    };
+    IVec2::new(center.x + direction, center.y)
+}
+
+fn housing_error_report(error: HousingError, tile: IVec2) -> HousingReport {
+    let (tag, payload, evil_score) = match error {
+        HousingError::TooSmall(count) => (1, count.min(u32::MAX as usize) as u32, 0),
+        HousingError::TooLarge(count) => (2, count.min(u32::MAX as usize) as u32, 0),
+        HousingError::MissingWall => (3, 0, 0),
+        HousingError::MissingLightSource => (4, 0, 0),
+        HousingError::MissingFlatSurface => (5, 0, 0),
+        HousingError::MissingComfortItem => (6, 0, 0),
+        HousingError::MissingEntrance => (7, 0, 0),
+        HousingError::Corrupted(score) => (8, 0, score),
+        HousingError::AlreadyOccupied => (9, 0, 0),
+        HousingError::NoFloorStandTile => (10, 0, 0),
+        HousingError::OutOfBounds => (11, 0, 0),
+    };
+    HousingReport {
+        interior_tiles: 0,
+        bounds: Rect::new(-tag, 0, payload, 0),
+        home_tile: tile,
+        evil_score,
+    }
+}
+
+impl HousingReport {
+    fn decode_housing_error(&self) -> HousingError {
+        let tag = -self.bounds.x;
+        match tag {
+            1 => HousingError::TooSmall(self.bounds.width as usize),
+            2 => HousingError::TooLarge(self.bounds.width as usize),
+            3 => HousingError::MissingWall,
+            4 => HousingError::MissingLightSource,
+            5 => HousingError::MissingFlatSurface,
+            6 => HousingError::MissingComfortItem,
+            7 => HousingError::MissingEntrance,
+            8 => HousingError::Corrupted(self.evil_score),
+            9 => HousingError::AlreadyOccupied,
+            10 => HousingError::NoFloorStandTile,
+            _ => HousingError::OutOfBounds,
+        }
+    }
+
+    /// Whether this report came from a valid house.
+    pub fn is_valid(&self) -> bool {
+        self.bounds.x >= 0
+    }
+
+    /// Whether this report came from a valid house.
+    pub fn is_ok(&self) -> bool {
+        self.is_valid()
+    }
+
+    /// Whether this report represents a failed housing check.
+    pub fn is_err(&self) -> bool {
+        !self.is_valid()
+    }
+
+    /// Convert a valid report into `Some(report)`.
+    pub fn ok(self) -> Option<Self> {
+        self.is_valid().then_some(self)
+    }
+
+    /// Return the validation error for a failed report.
+    pub fn err(self) -> Option<HousingError> {
+        if self.is_valid() {
+            None
+        } else {
+            Some(self.decode_housing_error())
+        }
+    }
+
+    /// Unwrap a valid report, panicking for a failed check.
+    pub fn unwrap(self) -> Self {
+        if self.is_valid() {
+            self
+        } else {
+            panic!("called `unwrap()` on an invalid housing report")
+        }
+    }
+
+    /// Unwrap a valid report with a custom panic message.
+    pub fn expect(self, message: &str) -> Self {
+        if self.is_valid() {
+            self
+        } else {
+            panic!("{message}")
+        }
+    }
+
+    /// Return the validation error, panicking for a valid report.
+    pub fn unwrap_err(self) -> HousingError {
+        if self.is_valid() {
+            panic!("called `unwrap_err()` on a valid housing report")
+        } else {
+            self.decode_housing_error()
+        }
+    }
+}
+
+impl PartialEq<Result<HousingReport, HousingError>> for HousingReport {
+    fn eq(&self, other: &Result<HousingReport, HousingError>) -> bool {
+        match other {
+            Ok(report) => self.is_valid() && self == report,
+            Err(error) => self.is_err() && self.decode_housing_error() == *error,
+        }
+    }
+}
+
+impl PartialEq<HousingReport> for Result<HousingReport, HousingError> {
+    fn eq(&self, other: &HousingReport) -> bool {
+        match self {
+            Ok(report) => other.is_valid() && other == report,
+            Err(error) => other.is_err() && other.decode_housing_error() == *error,
+        }
+    }
+}
+
+fn base_fallback_item(id: ItemId, max_stack: u16) -> ItemDef {
+    ItemDef {
+        id,
+        max_stack,
+        damage: 0,
+        knockback: 0.0,
+        crit: 0,
+        use_time: 0,
+        use_animation: 0,
+        use_style: UseStyle::None,
+        auto_reuse: false,
+        pick: 0,
+        axe: 0,
+        hammer: 0,
+        create_tile: None,
+        place_style: 0,
+        create_wall: None,
+        shoot: None,
+        shoot_speed: 0.0,
+        mana: 0,
+        heal_life: 0,
+        heal_mana: 0,
+        buff_type: None,
+        buff_time: 0,
+        defense: 0,
+        accessory: false,
+        consumable: false,
+        value: 0,
+        rare: 0,
+        ammo: 0,
+        use_ammo: 0,
+    }
+}
+
+fn raw_tile(raw: u16) -> TileId {
+    TileId::new(raw).expect("starter tile ID must be valid for release 329")
+}
+
+fn raw_proj(raw: u16) -> ProjId {
+    ProjId::new(raw).expect("starter projectile ID must be valid for release 329")
+}
+
+fn fallback_item_def(id: ItemId) -> Option<ItemDef> {
+    let item = match id.get() {
+        1 => ItemDef {
+            damage: 5,
+            knockback: 2.0,
+            use_time: 12,
+            use_animation: 12,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            pick: 40,
+            value: 100,
+            ..base_fallback_item(id, 1)
+        },
+        2 => ItemDef {
+            create_tile: Some(raw_tile(0)),
+            consumable: true,
+            ..base_fallback_item(id, 999)
+        },
+        3 => ItemDef {
+            create_tile: Some(raw_tile(1)),
+            consumable: true,
+            ..base_fallback_item(id, 999)
+        },
+        7 => ItemDef {
+            damage: 9,
+            use_time: 20,
+            use_animation: 20,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            hammer: 40,
+            value: 100,
+            ..base_fallback_item(id, 1)
+        },
+        8 => ItemDef {
+            use_style: UseStyle::HoldUp,
+            create_tile: Some(raw_tile(4)),
+            consumable: true,
+            ..base_fallback_item(id, 99)
+        },
+        9 => base_fallback_item(id, 999),
+        10 => ItemDef {
+            damage: 7,
+            use_time: 15,
+            use_animation: 15,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            axe: 35,
+            value: 100,
+            ..base_fallback_item(id, 1)
+        },
+        23 => base_fallback_item(id, 999),
+        28 => ItemDef {
+            max_stack: 30,
+            use_time: 17,
+            use_animation: 17,
+            use_style: UseStyle::DrinkLong,
+            consumable: true,
+            heal_life: 50,
+            value: 300,
+            ..base_fallback_item(id, 30)
+        },
+        36 => ItemDef {
+            create_tile: Some(raw_tile(18)),
+            consumable: true,
+            ..base_fallback_item(id, 99)
+        },
+        43 => ItemDef {
+            damage: 4,
+            knockback: 4.0,
+            crit: 4,
+            use_time: 29,
+            use_animation: 29,
+            use_style: UseStyle::Shoot,
+            shoot: Some(raw_proj(1)),
+            shoot_speed: 6.1,
+            value: 100,
+            use_ammo: 1,
+            ..base_fallback_item(id, 1)
+        },
+        ITEM_COPPER_SHORTSWORD => ItemDef {
+            damage: 7,
+            use_time: 12,
+            use_animation: 12,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            ..base_fallback_item(id, 1)
+        },
+        ITEM_COPPER_AXE => ItemDef {
+            damage: 3,
+            use_time: 20,
+            use_animation: 20,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            axe: 35,
+            ..base_fallback_item(id, 1)
+        },
+        ITEM_COPPER_PICKAXE => ItemDef {
+            damage: 4,
+            use_time: 15,
+            use_animation: 15,
+            use_style: UseStyle::Swing,
+            auto_reuse: true,
+            pick: 40,
+            ..base_fallback_item(id, 1)
+        },
+        _ => return None,
+    };
+    Some(item)
+}
+
+fn base_fallback_tile(id: TileId) -> TileDef {
+    TileDef {
+        id,
+        solid: false,
+        solid_top: false,
+        frame_important: false,
+        no_attach: false,
+        lava_death: false,
+        water_death: false,
+        min_pick: 0,
+        mine_resist: 0.0,
+        light_rgb: [0.0, 0.0, 0.0],
+        drop_item: None,
+        block_light: false,
+    }
+}
+
+fn fallback_tile_def(id: TileId) -> Option<TileDef> {
+    let tile = match id.get() {
+        0 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            drop_item: Some(item_id(2)),
+            ..base_fallback_tile(id)
+        },
+        1 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            drop_item: Some(item_id(3)),
+            ..base_fallback_tile(id)
+        },
+        2 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            ..base_fallback_tile(id)
+        },
+        4 => TileDef {
+            frame_important: true,
+            no_attach: true,
+            water_death: true,
+            lava_death: true,
+            drop_item: Some(item_id(8)),
+            light_rgb: [1.0, 0.85, 0.55],
+            ..base_fallback_tile(id)
+        },
+        5 => TileDef {
+            frame_important: true,
+            no_attach: true,
+            lava_death: true,
+            drop_item: Some(item_id(9)),
+            ..base_fallback_tile(id)
+        },
+        6 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            min_pick: 35,
+            drop_item: Some(item_id(11)),
+            ..base_fallback_tile(id)
+        },
+        7 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            drop_item: Some(item_id(12)),
+            ..base_fallback_tile(id)
+        },
+        8 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            min_pick: 55,
+            drop_item: Some(item_id(13)),
+            ..base_fallback_tile(id)
+        },
+        9 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            min_pick: 45,
+            drop_item: Some(item_id(14)),
+            ..base_fallback_tile(id)
+        },
+        17 => TileDef {
+            frame_important: true,
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            light_rgb: [1.0, 0.65, 0.3],
+            drop_item: Some(item_id(17)),
+            ..base_fallback_tile(id)
+        },
+        18 => TileDef {
+            frame_important: true,
+            drop_item: Some(item_id(36)),
+            ..base_fallback_tile(id)
+        },
+        19 => TileDef {
+            frame_important: true,
+            drop_item: Some(item_id(94)),
+            ..base_fallback_tile(id)
+        },
+        21 => TileDef {
+            frame_important: true,
+            drop_item: Some(item_id(58)),
+            ..base_fallback_tile(id)
+        },
+        30 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            drop_item: Some(item_id(9)),
+            ..base_fallback_tile(id)
+        },
+        215 => TileDef {
+            frame_important: true,
+            light_rgb: [1.0, 0.65, 0.3],
+            drop_item: Some(item_id(966)),
+            ..base_fallback_tile(id)
+        },
+        346 => TileDef {
+            solid: true,
+            solid_top: true,
+            block_light: true,
+            min_pick: 200,
+            mine_resist: 4.0,
+            ..base_fallback_tile(id)
+        },
+        _ => return None,
+    };
+    Some(tile)
 }
 
 fn initial_body(world: &WorldTiles, spawn: IVec2) -> PhysicsBody {
@@ -656,7 +1944,10 @@ fn enqueue_liquid_neighbors(liquids: &mut LiquidSim, world: &WorldTiles, pos: IV
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bosses::BossKind;
+    use crate::catalog::GameCatalog;
     use crate::npc::{Npc, vanilla_template};
+    use crate::wiring::{MechanismKind, WireColor, WireEvent};
     use crate::worldgen::{EvilKind, WorldGenConfig, WorldSize, generate_world};
     use alloc::vec;
     use tr_core::{NpcId, TileId};
@@ -1045,5 +2336,299 @@ mod tests {
         assert_eq!(max_stack_for_item(item(ITEM_COPPER_PICKAXE)), 1);
         assert_eq!(max_stack_for_item(item(ITEM_WORK_BENCH)), 99);
         assert_eq!(max_stack_for_item(item(ITEM_WOOD)), 999);
+    }
+
+    #[test]
+    fn catalog_drives_placement_mining_drops_and_pickup() {
+        let mut world = WorldTiles::new(20, 14);
+        for x in 0..20 {
+            assert!(world.set_tile(IVec2::new(x, 10), tile(0)));
+        }
+        let spawn = IVec2::new(5, 9);
+        let mut session = GameSession::from_tiles(world, spawn, 4, 8, 12)
+            .with_catalog(GameCatalog::starter_vanilla());
+        assert!(session.catalog().is_some());
+
+        let stone_block = item(3);
+        assert_eq!(
+            session
+                .catalog()
+                .and_then(|catalog| catalog.item(stone_block))
+                .and_then(|def| def.create_tile),
+            Some(tile(1))
+        );
+        assert!(
+            session
+                .player
+                .inventory
+                .pickup_item(ItemStack::new(stone_block, 2, 999))
+                .is_none()
+        );
+
+        let place_pos = IVec2::new(spawn.x + 1, spawn.y);
+        let summary = session.step(SessionInput {
+            place_tile: Some((place_pos, tile(1))),
+            ..SessionInput::default()
+        });
+        assert_eq!(summary.tiles_placed, 1);
+        assert_eq!(session.world.get(place_pos).unwrap().active, Some(tile(1)));
+        assert_eq!(session.player.inventory.count_item(stone_block), 1);
+
+        let summary = session.step(SessionInput {
+            mine_tile: Some(place_pos),
+            ..SessionInput::default()
+        });
+        assert_eq!(summary.tiles_mined, 1);
+        assert_eq!(session.world.get(place_pos).unwrap().active, None);
+        assert_eq!(session.dropped_items.active_count(), 1);
+        let dropped = session
+            .dropped_items
+            .items
+            .iter()
+            .find(|entry| entry.active)
+            .expect("mined tile should drop an item");
+        assert_eq!(dropped.stack.item_id, stone_block);
+        assert_eq!(dropped.stack.stack, 1);
+
+        let mut picked_up = false;
+        for _ in 0..180 {
+            session.step(SessionInput::default());
+            if session.player.inventory.count_item(stone_block) == 2
+                && session.dropped_items.active_count() == 0
+            {
+                picked_up = true;
+                break;
+            }
+        }
+        assert!(picked_up, "dropped item should be magnetized and picked up");
+
+        let hard_pos = IVec2::new(spawn.x + 2, spawn.y);
+        assert!(session.world.set_tile(hard_pos, tile(346)));
+        let summary = session.step(SessionInput {
+            mine_tile: Some(hard_pos),
+            ..SessionInput::default()
+        });
+        assert_eq!(summary.tiles_mined, 0);
+        assert_eq!(session.world.get(hard_pos).unwrap().active, Some(tile(346)));
+    }
+
+    #[test]
+    fn shimmer_transmutes_and_decrafts_dropped_items_with_bounce() {
+        let mut world = WorldTiles::new(20, 20);
+        for x in 0..20 {
+            world.set_tile(IVec2::new(x, 15), tile(0));
+        }
+        let shimmer_pos = IVec2::new(10, 14);
+        assert!(world.set_liquid(shimmer_pos, LiquidKind::Shimmer, 255));
+        let mut session = GameSession::from_tiles(world, IVec2::new(2, 14), 4, 10, 18);
+
+        let torch = item(ITEM_TORCH);
+        assert!(session.dropped_items.spawn(
+            Vec2::new(
+                shimmer_pos.x as f32 * TILE_SIZE_F32 + 2.0,
+                shimmer_pos.y as f32 * TILE_SIZE_F32 - 6.0
+            ),
+            Vec2::new(0.0, 2.0),
+            ItemStack::new(torch, 1, 99),
+        ));
+        let mut transmuted = false;
+        let mut bounced = false;
+        for _ in 0..120 {
+            session.step(SessionInput::default());
+            if let Some(entry) = session
+                .dropped_items
+                .items
+                .iter()
+                .find(|entry| entry.active)
+                && entry.stack.item_id == item(5353)
+            {
+                transmuted = true;
+                bounced = entry.velocity.y < 0.0;
+                break;
+            }
+        }
+        assert!(transmuted, "torch should transmute to Aether Torch");
+        assert!(bounced, "transmuted item should bounce upward");
+
+        let mut session = GameSession::from_tiles(
+            {
+                let mut world = WorldTiles::new(20, 20);
+                for x in 0..20 {
+                    world.set_tile(IVec2::new(x, 15), tile(0));
+                }
+                world.set_liquid(shimmer_pos, LiquidKind::Shimmer, 255);
+                world
+            },
+            IVec2::new(2, 14),
+            4,
+            10,
+            18,
+        );
+        let work_bench = item(ITEM_WORK_BENCH);
+        assert!(session.dropped_items.spawn(
+            Vec2::new(
+                shimmer_pos.x as f32 * TILE_SIZE_F32 + 2.0,
+                shimmer_pos.y as f32 * TILE_SIZE_F32 - 6.0
+            ),
+            Vec2::new(0.0, 2.0),
+            ItemStack::new(work_bench, 1, 99),
+        ));
+        let mut decrafted = false;
+        for _ in 0..120 {
+            session.step(SessionInput::default());
+            if let Some(entry) = session
+                .dropped_items
+                .items
+                .iter()
+                .find(|entry| entry.active)
+                && entry.stack.item_id == item(ITEM_WOOD)
+                && entry.stack.stack == 10
+            {
+                decrafted = entry.velocity.y < 0.0;
+                break;
+            }
+        }
+        assert!(decrafted, "work bench should decraft into wood");
+    }
+
+    #[test]
+    fn wiring_pulse_toggles_actuator_and_reports_mechanisms() {
+        let mut world = WorldTiles::new(10, 6);
+        let origin = IVec2::new(1, 2);
+        let actuator_pos = IVec2::new(3, 2);
+        let torch_pos = IVec2::new(5, 2);
+        for x in 1..=5 {
+            let cell = world.get_mut(IVec2::new(x, 2)).unwrap();
+            WireColor::Red.set_on_cell(cell, true);
+        }
+        assert!(world.set_tile(actuator_pos, tile(1)));
+        world.get_mut(actuator_pos).unwrap().actuator = true;
+        assert!(world.set_tile(torch_pos, tile(TILE_TORCH)));
+        let mut session = GameSession::from_tiles(world, IVec2::new(1, 4), 2, 4, 5);
+        session.wiring.register(torch_pos, MechanismKind::Torch);
+
+        let events = session.trigger_wire(origin, WireColor::Red);
+        assert!(events.contains(&WireEvent::ActuatorToggled(actuator_pos, true)));
+        assert!(events.contains(&WireEvent::TorchToggled(torch_pos)));
+        assert!(session.world.get(actuator_pos).unwrap().actuated);
+
+        let events = session.trigger_wire(origin, WireColor::Red);
+        assert!(events.contains(&WireEvent::ActuatorToggled(actuator_pos, false)));
+        assert!(events.contains(&WireEvent::TorchToggled(torch_pos)));
+        assert!(!session.world.get(actuator_pos).unwrap().actuated);
+    }
+
+    #[test]
+    fn housing_check_validates_built_room_and_rejects_open_sky() {
+        let mut world = WorldTiles::new(12, 12);
+        let (ox, oy) = (2usize, 2usize);
+        let (interior_w, interior_h) = (6usize, 6usize);
+        for y in oy..oy + interior_h + 2 {
+            for x in ox..ox + interior_w + 2 {
+                let border =
+                    x == ox || x == ox + interior_w + 1 || y == oy || y == oy + interior_h + 1;
+                let pos = IVec2::new(x as i32, y as i32);
+                if border {
+                    world.set_tile(pos, tile(1));
+                } else {
+                    world.set_wall(pos, Some(tr_core::WallId::new(1).unwrap()));
+                }
+            }
+        }
+        world.set_tile(
+            IVec2::new((ox + interior_w / 2) as i32, (oy + interior_h + 1) as i32),
+            tile(10),
+        );
+        let (ix, iy) = ((ox + 1) as i32, (oy + 1) as i32);
+        let bottom = iy + interior_h as i32 - 1;
+        world.set_tile(IVec2::new(ix, iy), tile(TILE_TORCH));
+        world.set_tile(IVec2::new(ix + 1, bottom), tile(14));
+        world.set_tile(IVec2::new(ix + 2, bottom), tile(15));
+        let start = IVec2::new(ix + interior_w as i32 / 2, iy + interior_h as i32 / 2);
+
+        let session = GameSession::from_tiles(world, start, 4, 8, 10);
+        let report = session.check_housing(start);
+        assert!(report.is_ok());
+        assert_eq!(report.interior_tiles, 36);
+        assert_eq!(report.home_tile, IVec2::new(3, 9));
+        assert_eq!(report.unwrap().evil_score, 0);
+
+        let sky_session =
+            GameSession::from_tiles(WorldTiles::new(10, 10), IVec2::new(5, 5), 4, 8, 9);
+        let sky = sky_session.check_housing(IVec2::new(5, 3));
+        assert!(sky.is_err());
+        assert_eq!(sky.unwrap_err(), HousingError::OutOfBounds);
+        assert!(matches!(sky.err(), Some(HousingError::OutOfBounds)));
+    }
+
+    #[test]
+    fn boss_encounter_spawns_and_steps_through_session() {
+        let mut world = WorldTiles::new(30, 20);
+        for x in 0..30 {
+            world.set_tile(IVec2::new(x, 15), tile(0));
+        }
+        let mut session = GameSession::from_tiles(world, IVec2::new(10, 14), 4, 10, 18);
+        assert!(session.active_boss.is_none());
+        assert!(session.spawn_boss(BossKind::KingSlime));
+        let encounter = session.active_boss.as_ref().unwrap();
+        assert_eq!(encounter.kind, BossKind::KingSlime);
+        assert_eq!(encounter.timer, 0);
+        assert!(encounter.living_parts() > 0);
+        assert!(!session.spawn_boss(BossKind::Skeletron));
+
+        session.step(SessionInput::default());
+        let encounter = session.active_boss.as_ref().unwrap();
+        assert_eq!(encounter.kind, BossKind::KingSlime);
+        assert_eq!(encounter.timer, 1);
+        assert!(encounter.phase.is_alive());
+        assert!(
+            encounter
+                .parts
+                .iter()
+                .all(|part| part.position.x.is_finite() && part.position.y.is_finite())
+        );
+    }
+
+    #[test]
+    fn catalog_item_use_heals_consumes_and_shoots() {
+        let mut world = WorldTiles::new(20, 14);
+        for x in 0..20 {
+            world.set_tile(IVec2::new(x, 10), tile(0));
+        }
+        let mut session = GameSession::from_tiles(world, IVec2::new(5, 9), 4, 8, 12)
+            .with_catalog(GameCatalog::starter_vanilla());
+        let potion = item(28);
+        assert!(
+            session
+                .player
+                .inventory
+                .pickup_item(ItemStack::new(potion, 2, 30))
+                .is_none()
+        );
+        session.player.vitals.life = 50;
+        assert!(session.use_item(potion, Vec2::ZERO));
+        assert_eq!(session.player.vitals.life, 100);
+        assert_eq!(session.player.inventory.count_item(potion), 1);
+        assert!(!session.use_item(potion, Vec2::ZERO));
+        for _ in 0..17 {
+            session.step(SessionInput::default());
+        }
+        assert!(session.use_item(potion, Vec2::ZERO));
+        assert_eq!(session.player.inventory.count_item(potion), 0);
+        for _ in 0..17 {
+            session.step(SessionInput::default());
+        }
+
+        let bow = item(43);
+        assert!(
+            session
+                .player
+                .inventory
+                .pickup_item(ItemStack::new(bow, 1, 1))
+                .is_none()
+        );
+        let before = session.projectiles.active_count();
+        assert!(session.use_item_at(bow, Vec2::new(1.0, 0.0)));
+        assert_eq!(session.projectiles.active_count(), before + 1);
     }
 }

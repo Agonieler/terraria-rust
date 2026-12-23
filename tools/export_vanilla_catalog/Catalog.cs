@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 record Tile(int Id, bool Solid, bool SolidTop, bool FrameImportant, bool NoAttach, bool LavaDeath,
@@ -185,6 +186,64 @@ record Catalog(Tile[] Tiles, Wall[] Walls, Item[] Items, Npc[] Npcs, Projectile[
         {
             U16(b.Id);
             Flags(b.Debuff, b.BuffNoSave, b.LightPet, b.VanityPet);
+        }
+    }
+}
+
+// Use the same snapshot as recipes.json, preserving recipe, group and stack order.
+static class RecipeBinary
+{
+    private static readonly string[] FlagNames = [
+        "needWater", "needLava", "needHoney", "needSnowBiome", "needGraveyardBiome",
+        "alchemy", "needTorchGodsFavor", "needMechdusa", "crimson", "corruption", "notDecraftable"
+    ];
+
+    public static void Write(Stream stream, JsonElement data)
+    {
+        using var w = new BinaryWriter(stream);
+        void Stack(JsonElement item)
+        {
+            w.Write(item.GetProperty("type").GetUInt16());
+            w.Write(item.GetProperty("stack").GetUInt16());
+        }
+        void Stacks(JsonElement items)
+        {
+            w.Write((byte)items.GetArrayLength());
+            foreach (var item in items.EnumerateArray()) Stack(item);
+        }
+
+        w.Write("TRREC1\0\0"u8);
+        w.Write(data.GetProperty("release").GetInt32());
+        var groups = data.GetProperty("groups");
+        w.Write((uint)groups.GetArrayLength());
+        foreach (var group in groups.EnumerateArray())
+        {
+            w.Write(group.GetProperty("id").GetInt32());
+            w.Write(group.GetProperty("decraftItemId").GetUInt16());
+            var valid = group.GetProperty("validItems");
+            w.Write((ushort)valid.GetArrayLength());
+            foreach (var item in valid.EnumerateArray()) w.Write(item.GetUInt16());
+        }
+
+        var recipes = data.GetProperty("recipes");
+        w.Write((uint)recipes.GetArrayLength());
+        foreach (var recipe in recipes.EnumerateArray())
+        {
+            w.Write(recipe.GetProperty("id").GetUInt16());
+            Stack(recipe.GetProperty("createItem"));
+            // Release 329 exposes one signed station ID, with -1 for no station.
+            int tile = recipe.GetProperty("requiredTile").GetInt32();
+            w.Write((byte)(tile >= 0 ? 1 : 0));
+            if (tile >= 0) w.Write((ushort)tile);
+            Stacks(recipe.GetProperty("requiredItem"));
+            var accepted = recipe.GetProperty("acceptedGroups");
+            w.Write((byte)accepted.GetArrayLength());
+            foreach (var group in accepted.EnumerateArray()) w.Write(group.GetInt32());
+            ushort flags = 0;
+            for (int i = 0; i < FlagNames.Length; i++)
+                if (recipe.GetProperty(FlagNames[i]).GetBoolean()) flags |= (ushort)(1 << i);
+            w.Write(flags);
+            Stacks(recipe.GetProperty("customShimmerResults"));
         }
     }
 }

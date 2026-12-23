@@ -4,9 +4,10 @@
 //! order from a single seed. Every pass derives its own stream from that seed
 //! so changing one pass does not perturb another.
 
+use crate::structures::{PlacedChest, StructureKind, StructurePlacement};
 use crate::tiles::{LiquidKind, WorldTiles};
 use alloc::vec::Vec;
-use tr_core::{IVec2, TileId, WallId};
+use tr_core::{IVec2, Rect, TileId, WallId};
 
 // ---------------------------------------------------------------------------
 // Public configuration and output types
@@ -111,6 +112,31 @@ pub struct GeneratedWorld {
     pub evil: EvilKind,
     /// Master seed used for this world.
     pub seed: u64,
+    /// Vanilla structures placed during world generation.
+    pub structures: Vec<StructurePlacement>,
+}
+
+impl GeneratedWorld {
+    /// Number of structures placed while generating this world.
+    pub fn structure_count(&self) -> usize {
+        self.structures.len()
+    }
+
+    /// Number of placed structures of a particular family.
+    pub fn structure_count_of(&self, kind: StructureKind) -> usize {
+        self.structures
+            .iter()
+            .filter(|placement| placement.kind == kind)
+            .count()
+    }
+
+    /// All loot chests placed by generated structures.
+    pub fn placed_chests(&self) -> Vec<&PlacedChest> {
+        self.structures
+            .iter()
+            .flat_map(|placement| placement.chests.iter())
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,9 +302,11 @@ const TID_GRAY_BRICK: TileId = make_tile(37);
 const TID_SNOW_BLOCK: TileId = make_tile(147);
 const TID_ICE_BLOCK: TileId = make_tile(148);
 const TID_SANDSTONE: TileId = make_tile(151);
+const TID_WOOD: TileId = make_tile(30);
 
 const WID_STONE: WallId = make_wall(1);
 const WID_DIRT: WallId = make_wall(2);
+const WID_WOOD: WallId = make_wall(4);
 
 // ---------------------------------------------------------------------------
 // Layout helpers
@@ -294,6 +322,14 @@ const ORE_SEED: u64 = 0x6F8D_0A17_3C95_0077;
 const DUNGEON_SEED: u64 = 0x92C4_5E71_0D3B_0088;
 const LANDMARK_SEED: u64 = 0xD5A1_4B83_6F09_0099;
 const HOUSE_SEED: u64 = 0x4C8E_137A_B6D2_00AA;
+const ISLAND_STRUCT_SEED: u64 = 0x1A2B_3C4D_5E6F_00D1;
+const TREE_STRUCT_SEED: u64 = 0x2B3C_4D5E_6F70_00D2;
+const DUNGEON_STRUCT_SEED: u64 = 0x3C4D_5E6F_7081_00D3;
+const TEMPLE_STRUCT_SEED: u64 = 0x4D5E_6F70_8192_00D4;
+const AETHER_STRUCT_SEED: u64 = 0x5E6F_7081_92A3_00D5;
+const PYRAMID_STRUCT_SEED: u64 = 0x6F70_8192_A3B4_00D6;
+const CABIN_STRUCT_SEED: u64 = 0x7081_92A3_B4C5_00D7;
+const RUIN_STRUCT_SEED: u64 = 0x8192_A3B4_C5D6_00D8;
 
 const TAG_TERRAIN_VARIANT: u64 = 0x1357_9BDF_2468_ACE1;
 const TAG_SNOW: u64 = 0x2468_ACE0_1357_9BDF;
@@ -380,6 +416,7 @@ pub fn generate_world(config: WorldGenConfig) -> GeneratedWorld {
             dungeon_side: 1,
             evil: config.evil,
             seed: config.seed,
+            structures: Vec::new(),
         };
     }
 
@@ -405,8 +442,17 @@ pub fn generate_world(config: WorldGenConfig) -> GeneratedWorld {
     caves_pass(&mut tiles, &heights, layout, config.seed);
     // Pass 4: depth-stratified ore veins.
     ores_pass(&mut tiles, layout, config.seed);
-    // Pass 5: spawn clearing, floating island, dungeon, and ruined houses.
-    let spawn = landmarks_pass(&mut tiles, &heights, layout, config.seed, dungeon_side);
+    // Pass 5: spawn clearing.
+    let spawn = landmarks_pass(&mut tiles, &heights, layout);
+    // Pass 6: vanilla structures, loot chests, and legacy underworld ruins.
+    let structures = structures_pass(
+        &mut tiles,
+        &heights,
+        layout,
+        config.seed,
+        spawn,
+        dungeon_side,
+    );
 
     GeneratedWorld {
         tiles,
@@ -417,6 +463,7 @@ pub fn generate_world(config: WorldGenConfig) -> GeneratedWorld {
         dungeon_side,
         evil: config.evil,
         seed: config.seed,
+        structures,
     }
 }
 
@@ -521,6 +568,40 @@ fn build_heightmap(layout: Layout, seed: u64) -> Vec<i32> {
 // Pass 2: biome patches
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+struct BiomeLayout {
+    snow_center: i32,
+    snow_half: i32,
+    desert_center: i32,
+    desert_half: i32,
+    jungle_center: i32,
+    jungle_half: i32,
+    evil_center: i32,
+    evil_half: i32,
+}
+
+fn biome_layout(layout: Layout, dungeon_side: i8) -> BiomeLayout {
+    let width = layout.width;
+    BiomeLayout {
+        snow_center: if dungeon_side > 0 {
+            width * 5 / 6
+        } else {
+            width / 6
+        },
+        snow_half: ((width / 16).max(5)).min((width / 5).max(1)),
+        desert_center: (width * 3 / 10).max(1),
+        desert_half: ((width / 22).max(4)).min((width / 7).max(1)),
+        jungle_center: if dungeon_side > 0 {
+            width / 6
+        } else {
+            width * 5 / 6
+        },
+        jungle_half: ((width / 18).max(5)).min((width / 5).max(1)),
+        evil_center: clamp_i32(width * 68 / 100, 1, width - 1),
+        evil_half: ((width / 16).max(4)).min((width / 7).max(1)),
+    }
+}
+
 fn biomes_pass(
     tiles: &mut WorldTiles,
     heights: &[i32],
@@ -531,23 +612,7 @@ fn biomes_pass(
 ) {
     let width = layout.width;
     let ocean_width = ocean_width_for(width);
-
-    let snow_center = if dungeon_side > 0 {
-        width * 5 / 6
-    } else {
-        width / 6
-    };
-    let jungle_center = if dungeon_side > 0 {
-        width / 6
-    } else {
-        width * 5 / 6
-    };
-    let snow_half = ((width / 16).max(5)).min((width / 5).max(1));
-    let jungle_half = ((width / 18).max(5)).min((width / 5).max(1));
-    let desert_center = (width * 3 / 10).max(1);
-    let desert_half = ((width / 22).max(4)).min((width / 7).max(1));
-    let evil_center = clamp_i32(width * 68 / 100, 1, width - 1);
-    let evil_half = ((width / 16).max(4)).min((width / 7).max(1));
+    let biomes = biome_layout(layout, dungeon_side);
 
     // Snow / ice on the dungeon side.
     let snow_noise = ValueNoise::new(mix64(seed ^ BIOME_SEED ^ TAG_SNOW));
@@ -555,8 +620,8 @@ fn biomes_pass(
         tiles,
         heights,
         layout,
-        snow_center,
-        snow_half,
+        biomes.snow_center,
+        biomes.snow_half,
         ocean_width,
         &snow_noise,
     );
@@ -567,8 +632,8 @@ fn biomes_pass(
         tiles,
         heights,
         layout,
-        desert_center,
-        desert_half,
+        biomes.desert_center,
+        biomes.desert_half,
         ocean_width,
         &desert_noise,
     );
@@ -579,8 +644,8 @@ fn biomes_pass(
         tiles,
         heights,
         layout,
-        jungle_center,
-        jungle_half,
+        biomes.jungle_center,
+        biomes.jungle_half,
         ocean_width,
         &jungle_noise,
     );
@@ -592,8 +657,8 @@ fn biomes_pass(
         layout,
         seed,
         evil,
-        evil_center,
-        evil_half,
+        biomes.evil_center,
+        biomes.evil_half,
         ocean_width,
     );
 }
@@ -999,16 +1064,14 @@ fn place_ore_vein(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 5: landmarks and spawn clearing
+// Pass 5: spawn clearing
 // ---------------------------------------------------------------------------
 
-fn landmarks_pass(
-    tiles: &mut WorldTiles,
-    heights: &[i32],
-    layout: Layout,
-    seed: u64,
-    dungeon_side: i8,
-) -> IVec2 {
+fn spawn_clear_half(width: i32) -> i32 {
+    (width / 80).clamp(4, 40).min((width / 4).max(1))
+}
+
+fn landmarks_pass(tiles: &mut WorldTiles, heights: &[i32], layout: Layout) -> IVec2 {
     let width = layout.width;
     let height = layout.height;
 
@@ -1018,7 +1081,7 @@ fn landmarks_pass(
     if flat_surface >= layout.underworld_y - 2 {
         flat_surface = (layout.underworld_y - 3).max(3);
     }
-    let clear_half = (width / 80).clamp(4, 40).min((width / 4).max(1));
+    let clear_half = spawn_clear_half(width);
     let clear_start = clamp_i32(spawn_x - clear_half, 0, width - 1);
     let clear_end = clamp_i32(spawn_x + clear_half, 0, width - 1);
     for x in clear_start..=clear_end {
@@ -1050,140 +1113,354 @@ fn landmarks_pass(
             }
         }
     }
-    let spawn = IVec2::new(spawn_x, flat_surface - 1);
-
-    // Floating island in the sky, away from the spawn clearing.
-    place_floating_island(tiles, layout, spawn_x, clear_half, dungeon_side);
-    // Dungeon entrance building and short shaft on the dungeon side.
-    place_dungeon(tiles, heights, layout, dungeon_side);
-    // Ruined underworld houses with brick floors.
-    place_underworld_houses(tiles, layout, seed);
-
-    spawn
+    IVec2::new(spawn_x, flat_surface - 1)
 }
 
-fn place_floating_island(
+// ---------------------------------------------------------------------------
+// Pass 6: vanilla structures and loot chests
+// ---------------------------------------------------------------------------
+
+fn rect_intersects_any(occupied: &[Rect], rect: Rect) -> bool {
+    occupied.iter().any(|other| rect.intersects(*other))
+}
+
+fn find_free_x<F>(rng: &mut WorldRng, min_x: i32, max_x: i32, mut fits: F) -> Option<i32>
+where
+    F: FnMut(i32) -> bool,
+{
+    if max_x < min_x {
+        return None;
+    }
+    let span = max_x - min_x + 1;
+    let offset = rng.range_i32(0, span);
+    for step in 0..span {
+        let x = min_x + (offset + step) % span;
+        if fits(x) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+fn structures_pass(
     tiles: &mut WorldTiles,
+    heights: &[i32],
     layout: Layout,
-    spawn_x: i32,
-    clear_half: i32,
+    seed: u64,
+    spawn: IVec2,
     dungeon_side: i8,
-) {
+) -> Vec<StructurePlacement> {
     let width = layout.width;
     let height = layout.height;
-    let island_half = (width / 24).clamp(4, 30).min((width / 5).max(2));
-    let mut island_x = if dungeon_side > 0 {
-        width * 3 / 10
-    } else {
-        width * 7 / 10
-    };
-    let min_gap = clear_half + island_half + 2;
-    if island_x < spawn_x && island_x > spawn_x - min_gap {
-        island_x = (spawn_x - min_gap).max(island_half + 1);
-    } else if island_x > spawn_x && island_x < spawn_x + min_gap {
-        island_x = (spawn_x + min_gap).min(width - island_half - 2);
+    let mut placed = Vec::new();
+    let mut occupied: Vec<Rect> = Vec::new();
+    if width < 32 || height < 32 {
+        return placed;
     }
-    island_x = clamp_i32(
-        island_x,
-        island_half + 1,
-        (width - island_half - 2).max(island_half + 1),
-    );
 
-    let max_depth = (height / 48).clamp(2, 24);
-    let mut island_y = (layout.surface_y * 2 / 5).max(3);
-    island_y = island_y.min((layout.surface_y - max_depth - 5).max(3));
+    let biomes = biome_layout(layout, dungeon_side);
+    let spawn_x = spawn.x;
+    let clear_half = spawn_clear_half(width);
+    let spawn_clear_start = spawn_x - clear_half;
+    let spawn_clear_end = spawn_x + clear_half;
+    let ocean_width = ocean_width_for(width);
 
-    for dx in -island_half..=island_half {
-        let x = island_x + dx;
-        if x < 1 || x >= width - 1 {
-            continue;
+    // Dungeon entrance on the outer surface side opposite the jungle.
+    let mut dungeon_rng = WorldRng::new(mix64(seed ^ DUNGEON_STRUCT_SEED));
+    if width >= 100 && height >= 48 {
+        let half = width / 2;
+        let range = if dungeon_side > 0 {
+            ((half + 1).max(8), (width - 47).min(width - 8))
+        } else {
+            (47_i32, (half - 1).min(width - 8))
+        };
+        if range.0 <= range.1 {
+            let target = if dungeon_side > 0 {
+                width * 4 / 5
+            } else {
+                width / 5
+            };
+            let dungeon_x = target.clamp(range.0, range.1);
+            let surf_y = heights[dungeon_x as usize];
+            if surf_y >= 12 && surf_y + 18 < height {
+                let placement = crate::structures::place_dungeon_entrance(
+                    tiles,
+                    &mut dungeon_rng,
+                    IVec2::new(dungeon_x, surf_y),
+                    dungeon_side,
+                    TID_GRAY_BRICK,
+                    WID_STONE,
+                );
+                occupied.push(placement.bounds);
+                placed.push(placement);
+            }
         }
-        let normalized = dx as f32 / island_half as f32;
-        let profile = clamp_f32(1.0 - normalized * normalized, 0.0, 1.0);
-        let column_top = island_y + ((1.0 - profile) * 1.5) as i32;
-        let thickness = 1 + (max_depth as f32 * profile) as i32;
-        for dy in 0..thickness {
-            let y = column_top + dy;
-            if y < 1 || y >= height {
+    }
+
+    // Desert pyramid on the desert patch when the surface has room.
+    let mut pyramid_rng = WorldRng::new(mix64(seed ^ PYRAMID_STRUCT_SEED));
+    if width >= 44 && height >= 40 {
+        for offset in [0_i32, 8, -8, 16, -16] {
+            let cx = clamp_i32(biomes.desert_center + offset, 20, width - 21);
+            let base_y = heights[cx as usize];
+            if base_y < 16 || base_y + 11 >= height {
                 continue;
             }
-            let position = IVec2::new(x, y);
-            tiles.clear_liquid(position);
-            let tile = if dy == 0 { TID_GRASS } else { TID_DIRT };
-            tiles.set_tile(position, tile);
-        }
-    }
-}
-
-fn place_dungeon(tiles: &mut WorldTiles, heights: &[i32], layout: Layout, dungeon_side: i8) {
-    let width = layout.width;
-    let height = layout.height;
-    let dungeon_x = if dungeon_side > 0 {
-        (width * 4 / 5).min(width - 8)
-    } else {
-        (width / 5).max(7)
-    };
-    let dungeon_x = clamp_i32(dungeon_x, 6, (width - 7).max(6));
-    let base_y =
-        heights[clamp_i32(dungeon_x, 0, width - 1) as usize].clamp(6, (height - 12).max(6));
-    let half_width = (width / 100).clamp(3, 7);
-    let building_height = (height / 22).clamp(4, 12);
-    let roof_y = (base_y - building_height).max(1);
-    let area_start = clamp_i32(dungeon_x - half_width - 1, 1, width - 2);
-    let area_end = clamp_i32(dungeon_x + half_width + 1, 1, width - 2);
-
-    for x in area_start..=area_end {
-        for y in roof_y..base_y {
-            let position = IVec2::new(x, y);
-            tiles.clear_tile(position);
-            tiles.clear_liquid(position);
-            tiles.set_wall(position, None);
+            let footprint = Rect::new(cx - 19, base_y - 15, 38, 27);
+            if footprint.x <= spawn_clear_end && footprint.x + 38 > spawn_clear_start {
+                continue;
+            }
+            if rect_intersects_any(&occupied, footprint) {
+                continue;
+            }
+            let placement = crate::structures::place_desert_pyramid(
+                tiles,
+                &mut pyramid_rng,
+                IVec2::new(cx, base_y),
+                TID_SANDSTONE,
+                WID_STONE,
+            );
+            occupied.push(placement.bounds);
+            placed.push(placement);
+            break;
         }
     }
 
-    let wall_left = clamp_i32(dungeon_x - half_width, 1, width - 2);
-    let wall_right = clamp_i32(dungeon_x + half_width, 1, width - 2);
-    for y in roof_y..=base_y {
-        let left = IVec2::new(wall_left, y);
-        let right = IVec2::new(wall_right, y);
-        tiles.set_tile(left, TID_GRAY_BRICK);
-        tiles.set_tile(right, TID_GRAY_BRICK);
-        tiles.set_wall(left, Some(WID_STONE));
-        tiles.set_wall(right, Some(WID_STONE));
-        for x in (wall_left + 1)..wall_right {
-            let interior = IVec2::new(x, y);
-            if y == roof_y || y == base_y {
-                if y == base_y && x == dungeon_x {
-                    tiles.clear_tile(interior);
-                } else {
-                    tiles.set_tile(interior, TID_GRAY_BRICK);
+    // Living trees on the surface outside spawn protection and the oceans.
+    let mut tree_rng = WorldRng::new(mix64(seed ^ TREE_STRUCT_SEED));
+    let tree_count = (width / 900).clamp(1, 5);
+    if width >= 50 && height >= 48 {
+        let min_x = (ocean_width + 14).max(13);
+        let max_x = (width - ocean_width - 15).max(min_x);
+        if min_x <= max_x {
+            for _ in 0..tree_count {
+                let fits = |x: i32| -> bool {
+                    if x < min_x || x > max_x {
+                        return false;
+                    }
+                    let base_y = heights[x as usize];
+                    if base_y < 51 || base_y + 16 >= height || base_y + 16 > layout.rock_y {
+                        return false;
+                    }
+                    if x + 12 >= spawn_clear_start && x - 12 <= spawn_clear_end {
+                        return false;
+                    }
+                    let footprint = Rect::new(x - 12, base_y - 48, 25, 64);
+                    !rect_intersects_any(&occupied, footprint)
+                };
+                if let Some(x) = find_free_x(&mut tree_rng, min_x, max_x, fits) {
+                    let base_y = heights[x as usize];
+                    let placement = crate::structures::place_living_tree(
+                        tiles,
+                        &mut tree_rng,
+                        IVec2::new(x, base_y),
+                    );
+                    occupied.push(placement.bounds);
+                    placed.push(placement);
                 }
-            } else {
-                tiles.clear_tile(interior);
-                tiles.clear_liquid(interior);
-                tiles.set_wall(interior, Some(WID_STONE));
             }
         }
     }
 
-    // Short entrance shaft below the building floor.
-    let shaft_depth = ((height / 10).max(4))
-        .min((layout.underworld_y - base_y - 4).max(2))
-        .min(height - base_y - 2);
-    let shaft_bottom = base_y + shaft_depth.max(2);
-    for y in base_y..=shaft_bottom {
-        let center = IVec2::new(dungeon_x, y);
-        tiles.clear_tile(center);
-        tiles.clear_liquid(center);
-        tiles.set_wall(center, Some(WID_STONE));
-        for side in [-1_i32, 1_i32] {
-            let liner = IVec2::new(clamp_i32(dungeon_x + side, 1, width - 2), y);
-            tiles.set_tile(liner, TID_GRAY_BRICK);
+    // Floating islands in the sky band above the surface.
+    let mut island_rng = WorldRng::new(mix64(seed ^ ISLAND_STRUCT_SEED));
+    let island_count = (width / 1400).clamp(1, 4) as usize;
+    if width >= 60 && height >= 32 {
+        let ideal_y = (layout.surface_y * 2 / 5).max(12);
+        let island_y_for = |x: i32| -> i32 {
+            let clearance = heights[x as usize] - 14;
+            let mut cy = if clearance >= 12 {
+                ideal_y.min(clearance).max(12)
+            } else {
+                12
+            };
+            cy = cy.min((height - 14).max(12)).max(12);
+            cy
+        };
+        let fractions: [i32; 4] = if dungeon_side > 0 {
+            [30, 70, 16, 84]
+        } else {
+            [70, 30, 84, 16]
+        };
+        for &fraction in fractions.iter().take(island_count) {
+            let base_x = clamp_i32(width * fraction / 100, 22, (width - 23).max(22));
+            let search_radius = (width / 30).clamp(2, 120);
+            let local_min = (base_x - search_radius).max(22);
+            let local_max = (base_x + search_radius).min((width - 23).max(22));
+            let fits = |x: i32, require_clearance: bool| -> bool {
+                if x < 22 || x > width - 23 {
+                    return false;
+                }
+                if require_clearance && heights[x as usize] - 14 < 9 {
+                    return false;
+                }
+                if x + 21 >= spawn_clear_start && x - 21 <= spawn_clear_end {
+                    return false;
+                }
+                let cy = island_y_for(x);
+                let footprint = Rect::new(x - 21, cy - 8, 42, 22);
+                !rect_intersects_any(&occupied, footprint)
+            };
+            let global_min = 22;
+            let global_max = (width - 23).max(22);
+            let chosen = find_free_x(&mut island_rng, local_min, local_max, |x| fits(x, true))
+                .or_else(|| find_free_x(&mut island_rng, global_min, global_max, |x| fits(x, true)))
+                .or_else(|| {
+                    find_free_x(&mut island_rng, global_min, global_max, |x| fits(x, false))
+                });
+            let x = chosen.unwrap_or(base_x);
+            let cy = island_y_for(x);
+            let placement =
+                crate::structures::place_floating_island(tiles, &mut island_rng, IVec2::new(x, cy));
+            occupied.push(placement.bounds);
+            placed.push(placement);
         }
     }
+
+    // Aether / Shimmer mini-biome in the outer cavern layer on the jungle side.
+    let mut aether_rng = WorldRng::new(mix64(seed ^ AETHER_STRUCT_SEED));
+    if width >= 70 && height >= 60 {
+        let jungle_side = -dungeon_side;
+        let outer_x = if jungle_side < 0 {
+            (width / 8).max(29)
+        } else {
+            (width - width / 8).min(width - 29)
+        };
+        let outer_x = outer_x.clamp(28, (width - 29).max(28));
+        let band_top = layout.rock_y;
+        let band_bottom = layout.underworld_y;
+        let span = (band_bottom - band_top).max(1);
+        let target_y = band_top + span * 60 / 100;
+        let min_cy = band_top + 16;
+        let upper = band_bottom - 17;
+        let cy = if min_cy <= upper {
+            target_y.clamp(min_cy, upper)
+        } else {
+            clamp_i32(target_y, 17, (height - 18).max(17))
+        };
+        let placement = crate::structures::place_aether_shimmer(
+            tiles,
+            &mut aether_rng,
+            IVec2::new(outer_x, cy),
+        );
+        occupied.push(placement.bounds);
+        placed.push(placement);
+    }
+
+    // Jungle Temple deep inside the underground jungle side.
+    let mut temple_rng = WorldRng::new(mix64(seed ^ TEMPLE_STRUCT_SEED));
+    if width >= 80 && height >= 48 {
+        let span = (layout.underworld_y - layout.rock_y).max(1);
+        let target_cy = layout.rock_y + span * 40 / 100;
+        let min_cy = (layout.rock_y + 10).max(11);
+        let max_cy = (layout.underworld_y - 12).max(min_cy);
+        let cy = clamp_i32(target_cy, min_cy, max_cy).clamp(11, (height - 13).max(11));
+        let max_x = (width - 27).max(39);
+        let footprint_at = |cx: i32| Rect::new(cx - 38, cy - 11, 65, 24);
+        let jungle_left = dungeon_side > 0;
+        let side_range = if jungle_left {
+            (39, (width / 2 - 26).max(39))
+        } else {
+            ((width / 2 + 37).min(max_x), max_x)
+        };
+        let side_range = (side_range.0 <= side_range.1).then_some(side_range);
+        let chosen = side_range
+            .and_then(|(lo, hi)| {
+                find_free_x(&mut temple_rng, lo, hi, |cx| {
+                    !rect_intersects_any(&occupied, footprint_at(cx))
+                })
+            })
+            .or_else(|| {
+                find_free_x(&mut temple_rng, 39, max_x, |cx| {
+                    !rect_intersects_any(&occupied, footprint_at(cx))
+                })
+            })
+            .unwrap_or_else(|| biomes.jungle_center.clamp(39, max_x.max(39)));
+        let placement =
+            crate::structures::place_jungle_temple(tiles, &mut temple_rng, IVec2::new(chosen, cy));
+        occupied.push(placement.bounds);
+        placed.push(placement);
+    }
+
+    // Scattered underground cabins across the cavern layer.
+    let mut cabin_rng = WorldRng::new(mix64(seed ^ CABIN_STRUCT_SEED));
+    let cabin_count = (width / 200).clamp(2, 24);
+    if width >= 40 && height >= 48 {
+        let min_cy = (layout.rock_y + 8).min(layout.underworld_y - 8).max(6);
+        let max_cy = (layout.underworld_y - 8).max(min_cy).min(height - 8);
+        if min_cy <= max_cy {
+            for _ in 0..cabin_count {
+                for _attempt in 0..6 {
+                    let cy = cabin_rng.range_i32(min_cy, max_cy + 1);
+                    let fits = |cx: i32| -> bool {
+                        if cx < 10 || cx > width - 11 {
+                            return false;
+                        }
+                        let footprint = Rect::new(cx - 9, cy - 6, 18, 12);
+                        !rect_intersects_any(&occupied, footprint)
+                    };
+                    if let Some(cx) = find_free_x(&mut cabin_rng, 10, (width - 11).max(10), fits) {
+                        let placement = crate::structures::place_underground_cabin(
+                            tiles,
+                            &mut cabin_rng,
+                            IVec2::new(cx, cy),
+                            TID_WOOD,
+                            WID_WOOD,
+                        );
+                        occupied.push(placement.bounds);
+                        placed.push(placement);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Ruined underworld houses across the underworld layer.
+    let mut ruin_rng = WorldRng::new(mix64(seed ^ RUIN_STRUCT_SEED));
+    let ruin_count = (width / 280).clamp(2, 16);
+    if width >= 40 && height >= 48 {
+        let lava_top = height - 1 - layout.lava_depth;
+        let max_base = (lava_top - 1).clamp(1, height - 2);
+        let min_base = (layout.underworld_y + 25).min(max_base).max(1);
+        if min_base <= max_base {
+            for _ in 0..ruin_count {
+                for _attempt in 0..6 {
+                    let base_y = if max_base > min_base {
+                        ruin_rng.range_i32(min_base, max_base + 1)
+                    } else {
+                        min_base
+                    };
+                    let fits = |cx: i32| -> bool {
+                        if cx < 10 || cx > width - 11 {
+                            return false;
+                        }
+                        let footprint = Rect::new(cx - 8, base_y - 25, 16, 27);
+                        !rect_intersects_any(&occupied, footprint)
+                    };
+                    if let Some(cx) = find_free_x(&mut ruin_rng, 10, (width - 11).max(10), fits) {
+                        let placement = crate::structures::place_underworld_ruin(
+                            tiles,
+                            &mut ruin_rng,
+                            IVec2::new(cx, base_y),
+                        );
+                        occupied.push(placement.bounds);
+                        placed.push(placement);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the legacy gray-brick underworld houses and obsidian pillars that
+    // predate structures, skipping any footprint already occupied by a ruin.
+    place_underworld_houses(tiles, layout, seed, &occupied);
+
+    placed
 }
 
-fn place_underworld_houses(tiles: &mut WorldTiles, layout: Layout, seed: u64) {
+fn place_underworld_houses(tiles: &mut WorldTiles, layout: Layout, seed: u64, occupied: &[Rect]) {
     let width = layout.width;
     let height = layout.height;
     let mut rng = WorldRng::new(mix64(seed ^ HOUSE_SEED ^ LANDMARK_SEED));
@@ -1200,6 +1477,15 @@ fn place_underworld_houses(tiles: &mut WorldTiles, layout: Layout, seed: u64) {
         let roof_y = (floor_y - 5).max(layout.underworld_y + 1);
         let left = (cx - half).max(1);
         let right = (cx + half).min(width - 2);
+        let footprint = Rect::new(
+            left,
+            roof_y,
+            (right - left + 1).max(0) as u32,
+            (floor_y - roof_y + 1).max(0) as u32,
+        );
+        if rect_intersects_any(occupied, footprint) {
+            continue;
+        }
 
         // Brick floor.
         for x in left..=right {

@@ -107,9 +107,196 @@ pub fn verify_catalog(bytes: &[u8]) -> io::Result<String> {
     Ok(report)
 }
 
+/// Verify the release 329 snapshot against independently observed recipe rows.
+pub fn verify_recipes(bytes: &[u8]) -> io::Result<String> {
+    use tr_sim::recipes::{VanillaRecipeBook, VanillaRecipeFlags as Flags};
+
+    let book = VanillaRecipeBook::decode_binary(bytes).map_err(invalid)?;
+    let groups = book.groups();
+    let rows = book.recipes();
+    if groups.len() != 34 || rows.len() != 3603 {
+        return Err(invalid(format!(
+            "expected 34 groups and 3603 recipes, got {} and {}",
+            groups.len(),
+            rows.len()
+        )));
+    }
+    if groups.iter().enumerate().any(|(i, g)| g.id != i as i32)
+        || rows.iter().enumerate().any(|(i, r)| usize::from(r.id) != i)
+    {
+        return Err(invalid(
+            "expected contiguous release 329 group and recipe IDs",
+        ));
+    }
+    let encoded = book.encode_binary();
+    if encoded != bytes {
+        let offset = encoded
+            .iter()
+            .zip(bytes)
+            .position(|(a, b)| a != b)
+            .unwrap_or(encoded.len().min(bytes.len()));
+        return Err(invalid(format!(
+            "recipe round-trip differs at byte {offset}"
+        )));
+    }
+
+    let wood = &groups[25];
+    if wood.decraft_item_id.get() != 9
+        || !wood
+            .valid_items
+            .iter()
+            .map(|id| id.get())
+            .eq([9, 619, 620, 621, 911, 1729, 2503, 2504, 5215])
+    {
+        return Err(invalid("unexpected Wood group (25)"));
+    }
+
+    let mut report = format!(
+        "Terraria {VERSION} release {} TRREC1 groups={} recipes={}\n",
+        book.release(),
+        groups.len(),
+        rows.len()
+    );
+    let mut check = |index: usize,
+                     name: &str,
+                     output: (u16, u16),
+                     items: &[(u16, u16)],
+                     station: Option<u16>,
+                     accepted: &[i32],
+                     flags: Flags|
+     -> io::Result<()> {
+        let row = &rows[index];
+        if (row.create_item.get(), row.create_stack) != output
+            || !row
+                .ingredients
+                .iter()
+                .map(|s| (s.item_id.get(), s.count))
+                .eq(items.iter().copied())
+            || !row.required_tiles.iter().map(|id| id.get()).eq(station)
+            || row.accepted_groups != accepted
+            || row.flags != flags
+        {
+            return Err(invalid(format!(
+                "unexpected {name} ({}) recipe {index}",
+                output.0
+            )));
+        }
+        report.push_str(&format!("{name} ({}) recipe {index} checked\n", output.0));
+        Ok(())
+    };
+    check(
+        0,
+        "Torch from Gel + Wood",
+        (8, 3),
+        &[(23, 1), (9, 1)],
+        None,
+        &[25],
+        Flags::default(),
+    )?;
+    check(
+        1014,
+        "Work Bench",
+        (36, 1),
+        &[(9, 10)],
+        None,
+        &[],
+        Flags::default(),
+    )?;
+    for (index, sword, flag) in [(2903, 46, Flags::CORRUPTION), (2904, 795, Flags::CRIMSON)] {
+        check(
+            index,
+            "Night's Edge",
+            (273, 1),
+            &[(sword, 1), (155, 1), (190, 1), (121, 1)],
+            Some(26),
+            &[],
+            flag,
+        )?;
+    }
+    check(
+        2907,
+        "Terra Blade",
+        (757, 1),
+        &[(675, 1), (674, 1), (1570, 1)],
+        Some(134),
+        &[],
+        Flags::default(),
+    )?;
+    check(
+        2908,
+        "Zenith",
+        (4956, 1),
+        &[
+            (757, 1),
+            (3063, 1),
+            (3065, 1),
+            (2880, 1),
+            (1826, 1),
+            (3018, 1),
+            (65, 1),
+            (1123, 1),
+            (989, 1),
+            (3507, 1),
+        ],
+        Some(134),
+        &[],
+        Flags::default(),
+    )?;
+    check(
+        266,
+        "Silver Bullet",
+        (278, 70),
+        &[(97, 70), (21, 1)],
+        Some(16),
+        &[],
+        Flags::default(),
+    )?;
+    let (recipe, results) = book
+        .shimmer_decraft(rows[266].create_item)
+        .ok_or_else(|| invalid("missing Silver Bullet decrafting recipe"))?;
+    if recipe.id != 266
+        || results != recipe.custom_shimmer_results
+        || !results
+            .iter()
+            .map(|s| (s.item_id.get(), s.count))
+            .eq([(97, 70), (14, 1)])
+    {
+        return Err(invalid("unexpected Silver Bullet custom shimmer results"));
+    }
+    report.push_str(&format!(
+        "Custom shimmer results checked\nByte-for-byte identical round-trip ({} bytes)\n",
+        bytes.len()
+    ));
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_and_incomplete_recipe_books() {
+        let mut empty = b"TRREC1\0\0".to_vec();
+        empty.extend(CUR_RELEASE.to_le_bytes());
+        empty.extend([0; 8]);
+        assert!(
+            verify_recipes(&empty)
+                .unwrap_err()
+                .to_string()
+                .contains("3603")
+        );
+        empty[8] ^= 1;
+        assert!(
+            verify_recipes(&empty)
+                .unwrap_err()
+                .to_string()
+                .contains("release")
+        );
+        assert_eq!(
+            verify_recipes(b"bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn rejects_corrupt_and_sparse_inputs() {
