@@ -3,13 +3,13 @@
 use crate::texture_cache::TextureCache;
 use crate::world_bridge::{WALL_ILLUMINANT, WALL_INVISIBLE};
 use std::io::{Error, ErrorKind, Result};
-use tr_core::{Color, IVec2, Rect, TileId, Vec2};
+use tr_core::{Color, IVec2, Rect, Vec2};
 use tr_format::world::WorldHeader;
 use tr_render::{
     Camera2D, SkyState, TILE_SIZE_PX, TileSlope,
     software::{Clip, RgbaImage, Sprite},
 };
-use tr_sim::framing::{compute_neighbor_mask, frame_variant, terrain_frame_coords};
+use tr_sim::framing::{vanilla_tile_frame, vanilla_wall_frame};
 use tr_sim::lighting::{DefaultLightEmitter, LightConfig, LightEmitter, LightGrid, RgbLight};
 use tr_sim::tiles::{LiquidKind, Slope, TileCell, WorldTiles, coating};
 
@@ -73,17 +73,28 @@ struct WorldEmitter;
 
 impl LightEmitter for WorldEmitter {
     fn tile_light(&self, cell: &TileCell) -> RgbLight {
-        DefaultLightEmitter.tile_light(cell)
+        let light = DefaultLightEmitter.tile_light(cell);
+        let Some(id) = cell.active else { return light };
+        // Merge emissive tiles independently with liquid in the same cell.
+        let rgb = match id.get() {
+            22 => [0.28, 0.13, 0.46],
+            37 | 58 => [0.72, 0.27, 0.09],
+            70..=72 => [0.16, 0.36, 0.67],
+            204 => [0.53, 0.14, 0.12],
+            211 => [0.20, 0.55, 0.15],
+            _ => return light,
+        };
+        light.max_merge(RgbLight::new(rgb))
     }
 
     fn blocks_light(&self, cell: &TileCell) -> bool {
-        // Let sunlight through plants, tree trunks, vines and platforms.
         DefaultLightEmitter.blocks_light(cell)
             && !cell.active.is_some_and(|id| {
                 matches!(
                     id.get(),
-                    3 | 5 | 19 | 20 | 24 | 32 | 52 | 61 | 62 | 71 | 73 | 74 | 82
-                        ..=84 | 110 | 113 | 115 | 165 | 185..=187 | 201 | 205 | 227 | 233 | 596
+                    3 | 5 | 19 | 20 | 24 | 27 | 28 | 32 | 51 | 52 | 61 | 62 | 71..=74
+                    | 82..=84 | 110 | 113 | 115 | 165 | 184..=187 | 201 | 205 | 227 | 233
+                    | 314 | 323 | 583..=589 | 596 | 616 | 634
                 )
             })
     }
@@ -95,31 +106,81 @@ fn sky_state(header: &WorldHeader) -> SkyState {
         time: header.time / if header.daytime { 54000.0 } else { 32400.0 },
         surface_y: header.surface as f32 * TILE_SIZE_PX,
         rock_y: header.rock_layer as f32 * TILE_SIZE_PX,
-        underworld_y: (header.height - 200) as f32 * TILE_SIZE_PX,
+        underworld_y: header.height.saturating_sub(200) as f32 * TILE_SIZE_PX,
         ..SkyState::default()
     }
 }
 
 fn lighting(world: &WorldTiles, bounds: Rect, sky: SkyState) -> LightGrid {
-    let mut lights = LightGrid::new(IVec2::new(bounds.x, bounds.y), bounds.width, bounds.height);
-    let c = sky.bottom_color();
-    let sunlight = RgbLight::new([c.r, c.g, c.b].map(|v| v as f32 / 255.0));
+    let origin = IVec2::new(bounds.x, bounds.y);
+    let mut lights = LightGrid::new(origin, bounds.width, bounds.height);
+    let elevation = sky.arc_position().y;
+    let sunlight = if sky.day_time {
+        let day = (elevation * 1.7).min(1.0);
+        RgbLight::new([0.78 + day * 0.22, 0.51 + day * 0.49, 0.40 + day * 0.60])
+    } else {
+        RgbLight::new([0.20, 0.25, 0.42]).scale(0.65 + elevation * 0.35)
+    };
+    // Seed direct sky from the top of each column, including the first
+    // exposed surface. A roof outside the light window still casts a shadow.
+    let surface = (sky.surface_y / TILE_SIZE_PX) as i32;
+    if bounds.y < surface {
+        for x in bounds.x..bounds.right() as i32 {
+            for y in 0..surface.min(bounds.bottom() as i32) {
+                let pos = IVec2::new(x, y);
+                let Some(cell) = world.get(pos) else { break };
+                if cell.wall.is_some() && !cell.has_coating(WALL_INVISIBLE) {
+                    break;
+                }
+                if y >= bounds.y {
+                    lights.add_dynamic_light(pos, sunlight);
+                }
+                if WorldEmitter.blocks_light(cell) || cell.liquid_amount > 0 {
+                    break;
+                }
+            }
+        }
+    }
+    // Sky was seeded above, so only propagate RGB and local sources here.
     lights.compute(
         world,
         &WorldEmitter,
-        sunlight,
-        (sky.surface_y / TILE_SIZE_PX) as i32,
+        RgbLight::BLACK,
+        0,
         &LightConfig::default(),
     );
     lights
+}
+
+// A saved world has no player light. Give open passages a little more
+// ambient light than buried rock, without turning ordinary ore into light
+// sources. Do this after propagation so ambient light cannot leak through
+// walls or affect the hue of fully lit surfaces.
+fn expose_preview(world: &WorldTiles, lights: &mut LightGrid) {
+    let bounds = Rect::new(
+        lights.origin.x,
+        lights.origin.y,
+        lights.width,
+        lights.height,
+    );
+    for (pos, light) in positions(bounds).zip(&mut lights.values) {
+        let open = !WorldEmitter.blocks_light(world.get(pos).unwrap());
+        let ambient = if open {
+            [0.42, 0.44, 0.51]
+        } else {
+            [0.25, 0.27, 0.32]
+        };
+        for (channel, base) in light.0.iter_mut().zip(ambient) {
+            *channel += base * (1. - *channel).powi(2);
+        }
+    }
 }
 
 fn corners(lights: &LightGrid, pos: IVec2, fullbright: bool) -> [[f32; 3]; 4] {
     if fullbright {
         return [[1.; 3]; 4];
     }
-    // Average the four cells sharing each vertex. A dim ambient floor keeps
-    // unlit caves legible in a static preview without placing a player light.
+    // Both sides of a shared vertex use exactly the same four samples.
     [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(dx, dy)| {
         let mut value = [0.0; 3];
         for y in pos.y + dy - 1..=pos.y + dy {
@@ -130,8 +191,7 @@ fn corners(lights: &LightGrid, pos: IVec2, fullbright: bool) -> [[f32; 3]; 4] {
                 }
             }
         }
-        let ambient = [0.34, 0.35, 0.42];
-        std::array::from_fn(|i| ambient[i] + (1.0 - ambient[i]) * value[i])
+        value
     })
 }
 
@@ -163,34 +223,14 @@ fn destination(camera: &Camera2D, pos: IVec2, margin: f32) -> Rect {
     )
 }
 
-fn tile_frame(world: &WorldTiles, pos: IVec2, cell: &TileCell) -> Rect {
-    if (cell.frame_x, cell.frame_y) != (-1, -1) {
-        return Rect::new(
-            i32::from(cell.frame_x.max(0)),
-            i32::from(cell.frame_y.max(0)),
-            16,
-            16,
-        );
+// Only absent optional sheets fall back. Surface I/O and decode errors
+// through render_world just like those for the required tile sheets.
+fn optional(result: Result<&RgbaImage>) -> Result<Option<&RgbaImage>> {
+    match result {
+        Ok(texture) => Ok(Some(texture)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    let mask = compute_neighbor_mask(world, pos, |a, b| {
-        a == b || matches!((a.get(), b.get()), (0, 2) | (2, 0))
-    });
-    let (col, row) = terrain_frame_coords(mask, frame_variant(pos));
-    Rect::new(i32::from(col) * 18, i32::from(row) * 18, 16, 16)
-}
-
-fn wall_frame(world: &WorldTiles, pos: IVec2) -> Rect {
-    let mut mask = 0;
-    for (bit, (dx, dy)) in [(0, -1), (0, 1), (-1, 0), (1, 0)].into_iter().enumerate() {
-        if world
-            .get(IVec2::new(pos.x + dx, pos.y + dy))
-            .is_some_and(|c| c.wall.is_some())
-        {
-            mask |= 1 << bit;
-        }
-    }
-    let (col, row) = terrain_frame_coords(mask, frame_variant(pos));
-    Rect::new(i32::from(col) * 36, i32::from(row) * 36, 32, 32)
 }
 
 fn liquid_color(kind: LiquidKind) -> Color {
@@ -203,63 +243,81 @@ fn liquid_color(kind: LiquidKind) -> Color {
     }
 }
 
-fn liquid_highlight(kind: LiquidKind) -> Color {
-    match kind {
-        LiquidKind::None => Color::TRANSPARENT,
-        LiquidKind::Water => Color::rgba(156, 214, 255, 190),
-        LiquidKind::Lava => Color::rgba(255, 220, 150, 230),
-        LiquidKind::Honey => Color::rgba(255, 230, 140, 215),
-        LiquidKind::Shimmer => Color::rgba(245, 225, 255, 220),
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiquidPatch {
+    kind: LiquidKind,
+    amount: u8,
+    surface: bool,
 }
 
-fn liquid_glow(kind: LiquidKind) -> Option<(Color, f32)> {
-    match kind {
-        LiquidKind::Lava => Some((Color::rgb(255, 120, 30), 0.32)),
-        LiquidKind::Shimmer => Some((Color::rgb(255, 170, 235), 0.24)),
-        _ => None,
-    }
-}
-
-/// Additively brighten an existing region without changing its alpha.
-fn add_emissive_glow(image: &mut RgbaImage, rect: Rect, color: Color, strength: f32) {
-    let Some(r) = image.bounds().intersection(rect) else {
-        return;
+fn liquid_patch(world: &WorldTiles, pos: IVec2) -> Option<LiquidPatch> {
+    let cell = world.get(pos)?;
+    let wet = |dx, dy| {
+        world
+            .get(IVec2::new(pos.x + dx, pos.y + dy))
+            .filter(|c| c.liquid_amount > 0 && c.liquid_kind.is_liquid())
     };
-    if !strength.is_finite() || strength <= 0.0 {
-        return;
+    let above = wet(0, -1);
+    if cell.liquid_amount > 0 {
+        return Some(LiquidPatch {
+            kind: cell.liquid_kind,
+            amount: cell.liquid_amount,
+            surface: !above.is_some_and(|c| c.liquid_kind == cell.liquid_kind),
+        });
     }
-    let gains = [
-        f32::from(color.r) * strength,
-        f32::from(color.g) * strength,
-        f32::from(color.b) * strength,
-    ];
-    let width = image.width as usize;
-    for y in r.y..r.bottom() as i32 {
-        for x in r.x..r.right() as i32 {
-            let i = (y as usize * width + x as usize) * 4;
-            let px = &mut image.pixels[i..i + 4];
-            if px[3] == 0 {
-                continue;
-            }
-            for (channel, gain) in px[..3].iter_mut().zip(gains) {
-                *channel = (f32::from(*channel) + gain).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+    // A sloped shore can have an empty liquid field even when submerged.
+    // Extend the neighboring pool under the cutout before drawing terrain.
+    if cell.active.is_none() || cell.slope == Slope::Full {
+        return None;
     }
+    if matches!(
+        cell.slope,
+        Slope::BottomLeft | Slope::BottomRight | Slope::HalfBrick
+    ) && let Some(c) = above
+    {
+        return Some(LiquidPatch {
+            kind: c.liquid_kind,
+            amount: 255,
+            surface: false,
+        });
+    }
+    let dx = match cell.slope {
+        Slope::BottomLeft | Slope::TopLeft => 1,
+        Slope::HalfBrick if wet(1, 0).is_some() => 1,
+        _ => -1,
+    };
+    let side = wet(dx, 0)?;
+    Some(LiquidPatch {
+        kind: side.liquid_kind,
+        amount: side.liquid_amount,
+        surface: !wet(dx, -1).is_some_and(|c| c.liquid_kind == side.liquid_kind),
+    })
 }
 
 fn draw_liquid(
     image: &mut RgbaImage,
+    cache: &mut TextureCache,
     dest: Rect,
-    cell: &TileCell,
-    light: [[f32; 3]; 4],
-    white: &RgbaImage,
-) {
-    if cell.liquid_amount == 0 || !cell.liquid_kind.is_liquid() || dest.is_empty() {
-        return;
+    patch: LiquidPatch,
+    mut light: [[f32; 3]; 4],
+    phase: i32,
+) -> Result<()> {
+    let LiquidPatch {
+        kind,
+        amount,
+        surface,
+    } = patch;
+    let id = match kind {
+        LiquidKind::None => return Ok(()),
+        LiquidKind::Water => 0,
+        LiquidKind::Lava => 1,
+        LiquidKind::Honey => 11,
+        LiquidKind::Shimmer => 14,
+    };
+    if amount == 0 || dest.is_empty() {
+        return Ok(());
     }
-    let fraction = f32::from(cell.liquid_amount) / 255.0;
+    let fraction = f32::from(amount) / 255.0;
     let height = ((dest.height as f32 * fraction).round() as u32).clamp(1, dest.height);
     let liquid = Rect::new(
         dest.x,
@@ -267,127 +325,583 @@ fn draw_liquid(
         dest.width,
         height,
     );
-    let sprite = Sprite {
-        light,
-        tint: liquid_color(cell.liquid_kind),
-        ..Default::default()
-    };
-    image.blit_sprite_tinted(white, white.bounds(), liquid, sprite);
-    if let Some((glow, strength)) = liquid_glow(cell.liquid_kind) {
-        add_emissive_glow(image, liquid, glow, strength);
+    for i in 0..2 {
+        for channel in 0..3 {
+            let bottom = light[3 - i][channel];
+            light[i][channel] = bottom + (light[i][channel] - bottom) * fraction;
+        }
     }
-    let highlight_height = (height / 8).max(1).min(height);
-    let highlight = Rect::new(liquid.x, liquid.y, liquid.width, highlight_height);
-    let sprite = Sprite {
-        light,
-        tint: liquid_highlight(cell.liquid_kind),
-        ..Default::default()
+    let color = liquid_color(kind);
+    let Some(texture) = optional(cache.liquid(id))? else {
+        static WHITE: std::sync::LazyLock<RgbaImage> = std::sync::LazyLock::new(|| RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        });
+        image.blit_sprite_tinted(
+            &WHITE,
+            WHITE.bounds(),
+            liquid,
+            Sprite {
+                light,
+                tint: color,
+                ..Default::default()
+            },
+        );
+        return Ok(());
     };
-    image.blit_sprite_tinted(white, white.bounds(), highlight, sprite);
+    // Water and shimmer have 17 horizontal wave frames. The lower half of
+    // Liquid_14 is a separate intensity mask for its luminous crest.
+    let x = if texture.width >= 306 {
+        phase.rem_euclid(17) * 18
+    } else {
+        0
+    };
+    let shimmer = id == 14;
+    let tint = if shimmer {
+        color
+    } else {
+        Color::rgba(255, 255, 255, color.a)
+    };
+    // Clip the filled portion instead of compressing the crest. Submerged
+    // cells only sample the body, avoiding stripes in deep water.
+    let rows = (16. * fraction).ceil() as u32;
+    let src = if surface {
+        Rect::new(x, 0, 16, rows)
+    } else {
+        Rect::new(x, 8, 16, 8)
+    };
+    image.blit_sprite_tinted(
+        texture,
+        src,
+        liquid,
+        Sprite {
+            light,
+            tint,
+            ..Default::default()
+        },
+    );
+    if shimmer && surface && texture.height >= 52 {
+        image.blit_sprite_tinted(
+            texture,
+            Rect::new(x, 36, 16, rows),
+            liquid,
+            Sprite {
+                tint: Color::rgba(255, 235, 255, 170),
+                ..Default::default()
+            },
+        );
+    }
+    Ok(())
 }
 
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    if !x.is_finite() || edge1 <= edge0 {
-        return if x.is_finite() && x >= edge1 {
-            1.0
-        } else {
-            0.0
-        };
-    }
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Paint the sky gradient and banded underground depth tints. Above
-/// `surface_y` only the sky gradient shows; below the layer thresholds dirt,
-/// stone, and a warm underworld glow accumulate over it.
+// Base colors are also used for incomplete Content trees.
 fn paint_backdrop(image: &mut RgbaImage, camera: &Camera2D, sky: SkyState) {
     let gradient = sky.sky_gradient();
-    let depth = sky.layer_opacities(camera.position.y);
-    let sky_color = |color: Color| {
-        let [r, g, b] = [color.r, color.g, color.b].map(|c| {
-            let exposure = depth[0] + 0.12 * depth[1] + 0.07 * depth[2];
-            (c as f32 * exposure).round() as u8
-        });
-        Color::rgb(r, g, b)
-    };
-    image.fill_gradient(sky_color(gradient.top), sky_color(gradient.bottom));
-    if image.width == 0 || image.height == 0 {
-        return;
+    image.fill_gradient(gradient.top, gradient.bottom);
+    for (depth, color) in [
+        (sky.surface_y, Color::rgb(29, 21, 18)),
+        (sky.rock_y, Color::rgb(14, 15, 20)),
+        (sky.underworld_y, Color::rgb(56, 22, 12)),
+    ] {
+        let y = camera.world_to_screen(Vec2::new(0., depth)).y.round() as u32;
+        if y < image.height {
+            image.fill_rect(Rect::new(0, y as i32, image.width, image.height - y), color);
+        }
     }
-    const BAND: f32 = 64.0;
-    for y in 0..image.height {
-        let world_y = camera.screen_to_world(Vec2::new(0.0, y as f32 + 0.5)).y;
-        let below_surface = smoothstep(sky.surface_y, sky.surface_y + BAND, world_y);
-        let below_rock = smoothstep(sky.rock_y, sky.rock_y + BAND, world_y);
-        let below_underworld = smoothstep(sky.underworld_y, sky.underworld_y + BAND, world_y);
-        if below_surface > 0.0 {
-            let alpha = (below_surface * 140.0).round().clamp(0.0, 255.0) as u8;
-            if alpha > 0 {
-                image.fill_rect(
-                    Rect::new(0, y as i32, image.width, 1),
-                    Color::rgba(74, 52, 36, alpha),
-                );
+}
+
+fn draw_sky(
+    image: &mut RgbaImage,
+    camera: &Camera2D,
+    header: &WorldHeader,
+    sky: SkyState,
+    cache: &mut TextureCache,
+) -> Result<()> {
+    let width = image.width as f32;
+    let height = image.height as f32;
+    let ground = header.spawn[1] as f32 * TILE_SIZE_PX;
+    let altitude = (ground - camera.position.y) * camera.zoom;
+    let scale = (height / 900.).clamp(0.5, 2.);
+    let arc = sky.arc_position();
+    let daylight = (arc.y * 1.7).min(1.);
+    let tint = if sky.day_time {
+        Color::rgb(
+            255,
+            (168. + 87. * daylight) as u8,
+            (135. + 120. * daylight) as u8,
+        )
+    } else {
+        Color::rgb(56, 68, 115)
+    };
+    if sky.day_time {
+        if let Some(gradient) = optional(cache.background(0))? {
+            let start = gradient.height / 4;
+            image.blit_sprite_tinted(
+                gradient,
+                Rect::new(0, start as i32, gradient.width, gradient.height - start),
+                image.bounds(),
+                Sprite {
+                    tint: Color::rgba(255, 255, 255, (daylight * 155.) as u8),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(sun) = optional(cache.sun())? {
+            let size = (sun.width as f32 * scale * 1.3).round() as u32;
+            let x = width * arc.x - size as f32 * 0.5;
+            let y = height * (0.51 - 0.45 * arc.y) - size as f32 * 0.5;
+            image.blit_sprite_tinted(
+                sun,
+                sun.bounds(),
+                Rect::new(x.round() as i32, y.round() as i32, size, size),
+                Sprite::default(),
+            );
+        }
+    }
+
+    for (id, x, y, speed) in [
+        (0, 0.02, 0.14, 0.04),
+        (1, 0.44, 0.05, 0.07),
+        (2, 0.69, 0.21, 0.05),
+        (3, 0.90, 0.10, 0.08),
+    ] {
+        let Some(cloud) = optional(cache.cloud(id))? else {
+            continue;
+        };
+        let w = cloud.width as f32 * scale;
+        let h = cloud.height as f32 * scale;
+        let scroll = (header.time as f32 * header.wind_speed - camera.position.x) * speed;
+        let left = (x * width + scroll + w).rem_euclid(width + w) - w;
+        let top = y * height + altitude * speed;
+        let dest = Rect::new(
+            left.round() as i32,
+            top.round() as i32,
+            w.round() as u32,
+            h.round() as u32,
+        );
+        image.blit_sprite_tinted(
+            cloud,
+            cloud.bounds(),
+            dest,
+            Sprite {
+                tint,
+                ..Default::default()
+            },
+        );
+    }
+
+    // Anchor the horizon to the spawn elevation, independent of local
+    // hill heights. Round the repeat period once to avoid vertical seams.
+    for (id, horizon, scroll) in [
+        (93, 0.24, 0.07),
+        (7, 0.33, 0.12),
+        (8, 0.43, 0.18),
+        (55, 0.50, 0.27),
+    ] {
+        let Some(layer) = optional(cache.background(id))? else {
+            continue;
+        };
+        let w = (layer.width as f32 * scale).round().max(1.) as i32;
+        let h = (layer.height as f32 * scale).round().max(1.) as u32;
+        let mut x = -((camera.position.x * scroll).round() as i32).rem_euclid(w);
+        let y = screen_i32(height * horizon + altitude * scroll);
+        let sprite = Sprite {
+            tint,
+            ..Default::default()
+        };
+        while x < image.width as i32 {
+            let dest = Rect::new(x, y, w as u32, h);
+            image.blit_sprite_tinted(layer, layer.bounds(), dest, sprite);
+            if dest.bottom() < i64::from(image.height) {
+                let bottom = dest.bottom() as i32;
+                let tail = Rect::new(x, bottom, w as u32, (image.height as i32 - bottom) as u32);
+                let src = Rect::new(0, layer.height as i32 - 1, layer.width, 1);
+                image.blit_sprite_tinted(layer, src, tail, sprite);
+            }
+            x += w;
+        }
+    }
+    Ok(())
+}
+
+// Sheets 1 and 4 are single-row transition strips. Sheets 2 and 3
+// repeat in both axes. Align each 16px patch to the same light vertices
+// as the terrain above it, including at fractional camera zooms.
+fn depth_frame(sky: SkyState, pos: IVec2) -> Option<(u16, i32)> {
+    let surface = (sky.surface_y / TILE_SIZE_PX) as i32;
+    let rock = (sky.rock_y / TILE_SIZE_PX) as i32;
+    let hell = (sky.underworld_y / TILE_SIZE_PX) as i32;
+    let y = pos.y;
+    if y < surface {
+        None
+    } else if y >= hell {
+        Some((5, y - hell))
+    } else if y >= rock {
+        Some(if y == rock { (4, 0) } else { (3, y - rock - 1) })
+    } else if y == surface {
+        Some((1, 0))
+    } else {
+        Some((2, y - surface - 1))
+    }
+}
+
+fn draw_backgrounds(
+    image: &mut RgbaImage,
+    camera: &Camera2D,
+    cache: &mut TextureCache,
+    sky: SkyState,
+    lights: &LightGrid,
+    visible: Rect,
+) -> Result<()> {
+    for pos in positions(visible) {
+        let Some((id, row)) = depth_frame(sky, pos) else {
+            continue;
+        };
+        let dest = destination(camera, pos, 0.);
+        if !dest.intersects(image.bounds()) {
+            continue;
+        }
+        let Some(tex) = optional(cache.background(id))? else {
+            continue;
+        };
+        let sx = pos.x.rem_euclid((tex.width / 16).max(1) as i32) * 16;
+        let sy = row.rem_euclid((tex.height / 16).max(1) as i32) * 16;
+        let mut light = corners(lights, pos, false);
+        if id == 5 {
+            for c in &mut light {
+                for (channel, min) in c.iter_mut().zip([0.75, 0.45, 0.3]) {
+                    *channel = channel.max(min);
+                }
             }
         }
-        if below_rock > 0.0 {
-            let alpha = (below_rock * 165.0).round().clamp(0.0, 255.0) as u8;
-            if alpha > 0 {
-                image.fill_rect(
-                    Rect::new(0, y as i32, image.width, 1),
-                    Color::rgba(34, 36, 44, alpha),
-                );
-            }
-        }
-        if below_underworld > 0.0 {
-            let alpha = (below_underworld * 115.0).round().clamp(0.0, 255.0) as u8;
-            if alpha > 0 {
-                image.fill_rect(
-                    Rect::new(0, y as i32, image.width, 1),
-                    Color::rgba(204, 92, 28, alpha),
-                );
-            }
-        }
+        image.blit_sprite_tinted(
+            tex,
+            Rect::new(sx, sy, 16, 16),
+            dest,
+            Sprite {
+                light,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    src: Rect,
+    dx: i32,
+    dy: i32,
+}
+
+impl Frame {
+    fn new(src: Rect, dx: i32, dy: i32) -> Self {
+        Self { src, dx, dy }
+    }
+
+    fn destination(self, camera: &Camera2D, pos: IVec2) -> Option<Rect> {
+        world_rect(
+            camera,
+            Vec2::new(
+                pos.x as f32 * TILE_SIZE_PX + self.dx as f32,
+                pos.y as f32 * TILE_SIZE_PX + self.dy as f32,
+            ),
+            Vec2::new(self.src.width as f32, self.src.height as f32),
+        )
+        .filter(|dest| dest.intersects(camera.viewport))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TreeKind {
-    Vanilla,
-    Palm,
+struct TreeStyle {
+    sheet: u16,
+    // Horizontal bank in Tiles_5 or vertical bank in Tiles_323.
+    trunk: i32,
+    // Color group within the palm and hallow foliage sheets.
+    group: i32,
 }
 
-fn tree_kind(cell: &TileCell) -> Option<TreeKind> {
-    match cell.active?.get() {
-        5 => Some(TreeKind::Vanilla),
-        323 => Some(TreeKind::Palm),
+fn tree_style(
+    world: &WorldTiles,
+    header: &WorldHeader,
+    pos: IVec2,
+    cell: &TileCell,
+    id: u16,
+) -> Option<TreeStyle> {
+    let fixed = |sheet| {
+        Some(TreeStyle {
+            sheet,
+            trunk: 0,
+            group: 0,
+        })
+    };
+    match id {
+        5 | 323 => {}
+        583..=589 => return fixed(22 + id - 583),
+        596 => return fixed(29),
+        616 => return fixed(30),
+        634 => return fixed(31),
+        _ => return None,
+    }
+
+    // Side roots, bare stubs and leafy branches live one column away
+    // from the trunk. All three must follow the same soil and region.
+    let dx = match (id, cell.frame_x, cell.frame_y) {
+        (5, 44, 132..) | (5, 66, 0..=44) => 1,
+        (5, 22, 132..=176) | (5, 66, 198..) | (5, 88, 66..=110) => -1,
+        _ => 0,
+    };
+    let x = pos.x + dx;
+    let soil = (pos.y + 1..world.height() as i32)
+        .map(|y| {
+            world
+                .get(IVec2::new(x, y))
+                .and_then(|c| c.active)
+                .map(|tile| tile.get())
+        })
+        .find(|&tile| tile != Some(id))
+        .flatten();
+
+    if id == 323 {
+        let group = match soil {
+            Some(234) => 1, // crimsand
+            Some(116) => 2, // pearlsand
+            Some(112) => 3, // ebonsand
+            _ => 0,
+        };
+        let inland = x >= 380 && x < header.width.saturating_sub(380);
+        return Some(TreeStyle {
+            sheet: if inland { 21 } else { 15 },
+            trunk: group + if inland { 4 } else { 0 },
+            group,
+        });
+    }
+    let (sheet, trunk) = match soil {
+        Some(23) => (1, 1),
+        Some(60) => (2, 2),
+        Some(109) => (3, 3),
+        Some(147 | 161) => (4, 4),
+        Some(199) => (5, 5),
+        Some(70) => (14, 7),
+        _ => {
+            let region = header.tree_x.partition_point(|&boundary| x >= boundary);
+            let style = header
+                .tree_tops
+                .get(region)
+                .copied()
+                .unwrap_or(header.tree_styles[region]);
+            return fixed(match style {
+                1..=5 => 5 + style as u16,
+                _ => 0,
+            });
+        }
+    };
+    Some(TreeStyle {
+        sheet,
+        trunk,
+        group: if sheet == 3 { x.rem_euclid(3) } else { 0 },
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Foliage {
+    Top(u16),
+    Branch(u16),
+}
+
+fn foliage(tree: TreeStyle, x: i16, y: i16) -> Option<(Foliage, Frame)> {
+    let style = tree.sheet;
+    if matches!(style, 15 | 21) {
+        if !matches!(x, 88 | 110 | 132) {
+            return None;
+        }
+        let v = i32::from((x - 88) / 22);
+        let (stride, height, anchor) = if style == 15 {
+            (82, 80, 40)
+        } else {
+            (116, 96, 56)
+        };
+        let src = Rect::new(
+            v * stride,
+            tree.group * (height + 2),
+            (stride - 2) as u32,
+            height as u32,
+        );
+        return Some((
+            Foliage::Top(style),
+            Frame::new(src, i32::from(y) + 8 - anchor, 16 - height),
+        ));
+    }
+
+    // The marker's row selects the variant, even on paired branches.
+    if !matches!(y, 198 | 220 | 242) {
+        return None;
+    }
+    let v = i32::from((y - 198) / 22);
+    match x {
+        22 => {
+            // Measure the anchor at the neck of the sprite. Atlas padding
+            // is not symmetric on the wide flowering and jungle tops.
+            let (stride, height, anchor) = match style {
+                2 => (116, 96, 56),
+                3 => (82, 140, 40),
+                29 | 30 => (120, 96, 60),
+                22..=28 | 31 => (118, 96, 58),
+                _ => (82, 80, 40),
+            };
+            let src = Rect::new(
+                (v + tree.group * 3) * stride,
+                0,
+                (stride - 2) as u32,
+                height as u32,
+            );
+            Some((
+                Foliage::Top(style),
+                Frame::new(src, 8 - anchor, 16 - height),
+            ))
+        }
+        44 | 66 => {
+            let (sx, dx) = if x == 44 { (0, -24) } else { (42, 0) };
+            let src = Rect::new(sx, (v + tree.group * 3) * 42, 40, 40);
+            Some((Foliage::Branch(style), Frame::new(src, dx, -12)))
+        }
         _ => None,
     }
 }
 
-fn is_tree_trunk(id: TileId) -> bool {
-    matches!(id.get(), 5 | 323)
+// Unlike ordinary saved frames, minecart tracks store a pair of track
+// indices (front and optional crossing). Sloped segments have an extra
+// piece below their low end to fill the join to the next tile.
+fn track_frame(index: i16) -> Frame {
+    let (col, row) = match index {
+        0..=3 => (i32::from(index), 0),
+        4 | 5 => (i32::from(index) - 4, 2),
+        6 | 7 => (i32::from(index) - 6, 1),
+        8 | 9 => (i32::from(index) - 8, 3),
+        10..=13 => (i32::from(index) - 6, 0),
+        20..=23 => (i32::from(index) - 18, 1),
+        _ => (1, 0),
+    };
+    Frame::new(Rect::new(col * 18, row * 18, 16, 16), 0, 0)
 }
 
-fn average_light(light: [[f32; 3]; 4]) -> [f32; 3] {
-    let mut sum = [0.0; 3];
-    for corner in light {
-        for (total, channel) in sum.iter_mut().zip(corner) {
-            *total += channel * 0.25;
+fn tile_frame(
+    world: &WorldTiles,
+    pos: IVec2,
+    cell: &TileCell,
+    id: u16,
+    tree: Option<TreeStyle>,
+) -> Frame {
+    let (fx, fy) = if (cell.frame_x, cell.frame_y) == (-1, -1) {
+        vanilla_tile_frame(world, pos)
+    } else {
+        (cell.frame_x, cell.frame_y)
+    };
+    let (mut x, mut y) = (i32::from(fx.max(0)), i32::from(fy.max(0)));
+    if let Some(tree) = tree {
+        // Palm frame_y is signed horizontal lean in world pixels.
+        let dx = if id == 323 {
+            y = tree.trunk * 22;
+            i32::from(fy) - 2
+        } else {
+            x += tree.trunk * 176;
+            -2
+        };
+        return Frame::new(Rect::new(x, y, 20, 20), dx, 0);
+    }
+    let (w, h, dx, dy) = match id {
+        3 | 24 | 61 | 71 | 82..=84 | 110 | 201 => (16, 20, 0, -2),
+        73 | 74 | 113 => (16, 32, 0, -14),
+        27 | 28 | 185..=187 => {
+            // Extra decoration styles wrap to a second bank in the atlas.
+            if id == 185 && x >= 1908 {
+                x -= 1908;
+                y += 18;
+            } else if id == 187 && x >= 1890 {
+                x -= 1890;
+                y += 36;
+            }
+            (16, 16, 0, 2)
+        }
+        165 => (16, 16, 0, if matches!(y, 0 | 18 | 72) { -2 } else { 2 }),
+        184 => (20, 16, -2, 0),
+        _ => (16, 16, 0, 0),
+    };
+    Frame::new(Rect::new(x, y, w, h), dx, dy)
+}
+
+fn draw_tile(
+    image: &mut RgbaImage,
+    camera: &Camera2D,
+    cache: &mut TextureCache,
+    world: &WorldTiles,
+    header: &WorldHeader,
+    pos: IVec2,
+    lights: &LightGrid,
+) -> Result<()> {
+    let cell = world.get(pos).unwrap();
+    let Some(tile) = cell
+        .active
+        .filter(|_| !cell.has_coating(coating::INVISIBLE))
+    else {
+        return Ok(());
+    };
+    let id = tile.get();
+    let sprite = Sprite {
+        tint: if cell.actuated {
+            Color::rgb(128, 128, 128)
+        } else {
+            Color::WHITE
+        },
+        light: corners(lights, pos, cell.has_coating(coating::ILLUMINANT)),
+        // Platform slopes are pre-drawn in Tiles_19.
+        clip: if id == 19 {
+            Clip::Full
+        } else {
+            clip(cell.slope)
+        },
+        ..Default::default()
+    };
+    if id == 314 {
+        let mut draw_piece = |piece: Frame| -> Result<()> {
+            if let Some(dest) = piece.destination(camera, pos) {
+                image.blit_sprite_tinted(cache.tile(tile)?, piece.src, dest, sprite);
+            }
+            Ok(())
+        };
+        for index in [cell.frame_y, cell.frame_x] {
+            if index < 0 {
+                continue;
+            }
+            draw_piece(track_frame(index))?;
+            if matches!(index, 4 | 5 | 8 | 9) {
+                let col = i32::from(matches!(index, 5 | 8));
+                draw_piece(Frame::new(Rect::new(col * 18, 6 * 18, 16, 16), 0, 16))?;
+            }
+        }
+        return Ok(());
+    }
+    let tree = tree_style(world, header, pos, cell, id);
+    let frame = tile_frame(world, pos, cell, id, tree);
+    let leaves = tree.and_then(|tree| foliage(tree, cell.frame_x, cell.frame_y));
+    if (leaves.is_none() || id == 323)
+        && let Some(dest) = frame.destination(camera, pos)
+    {
+        image.blit_sprite_tinted(cache.tile(tile)?, frame.src, dest, sprite);
+    }
+    if let Some((kind, leaf)) = leaves
+        && let Some(dest) = leaf.destination(camera, pos)
+    {
+        let texture = match kind {
+            Foliage::Top(style) => cache.tree_tops(style),
+            Foliage::Branch(style) => cache.tree_branches(style),
+        };
+        if let Some(texture) = optional(texture)? {
+            image.blit_sprite_tinted(texture, leaf.src, dest, sprite);
         }
     }
-    sum
-}
-
-fn shade_color(color: Color, light: [f32; 3]) -> Color {
-    let channel =
-        |value: u8, factor: f32| (f32::from(value) * factor).round().clamp(0.0, 255.0) as u8;
-    Color::rgba(
-        channel(color.r, light[0]),
-        channel(color.g, light[1]),
-        channel(color.b, light[2]),
-        color.a,
-    )
+    Ok(())
 }
 
 fn screen_i32(value: f32) -> i32 {
@@ -428,107 +942,6 @@ fn fill_screen_circle(image: &mut RgbaImage, center: Vec2, radius: f32, color: C
     }
 }
 
-fn draw_screen_line(image: &mut RgbaImage, start: Vec2, end: Vec2, width: f32, color: Color) {
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    if !dx.is_finite() || !dy.is_finite() || !width.is_finite() || width <= 0.0 {
-        return;
-    }
-    let distance = (dx * dx + dy * dy).sqrt();
-    let step = (width * 0.45).max(0.5);
-    let steps = ((distance / step).ceil() as u32).clamp(1, 2048);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let point = Vec2::new(start.x + dx * t, start.y + dy * t);
-        fill_screen_circle(image, point, width * 0.5, color);
-    }
-}
-
-fn draw_tree_canopy(
-    image: &mut RgbaImage,
-    camera: &Camera2D,
-    pos: IVec2,
-    kind: TreeKind,
-    light: [[f32; 3]; 4],
-) {
-    let scale = camera.effective_zoom();
-    if !scale.is_finite() || scale <= 0.0 {
-        return;
-    }
-    let top = camera.world_to_screen(Vec2::new(
-        pos.x as f32 * TILE_SIZE_PX + TILE_SIZE_PX * 0.5,
-        pos.y as f32 * TILE_SIZE_PX + 1.0,
-    ));
-    let lit = average_light(light);
-    match kind {
-        TreeKind::Vanilla => {
-            let r = 9.0 * scale;
-            let branch = shade_color(Color::rgba(92, 62, 36, 235), lit);
-            draw_screen_line(
-                image,
-                Vec2::new(top.x, top.y + r * 0.25),
-                Vec2::new(top.x - r * 0.85, top.y + r * 0.5),
-                (2.2 * scale).max(1.0),
-                branch,
-            );
-            draw_screen_line(
-                image,
-                Vec2::new(top.x, top.y + r * 0.25),
-                Vec2::new(top.x + r * 0.85, top.y + r * 0.55),
-                (2.2 * scale).max(1.0),
-                branch,
-            );
-            let dark = shade_color(Color::rgba(22, 74, 34, 235), lit);
-            let mid = shade_color(Color::rgba(44, 122, 48, 240), lit);
-            let highlight = shade_color(Color::rgba(104, 180, 80, 220), lit);
-            fill_screen_circle(image, Vec2::new(top.x, top.y - r * 0.15), r, dark);
-            fill_screen_circle(
-                image,
-                Vec2::new(top.x - r * 0.55, top.y + r * 0.08),
-                r * 0.58,
-                mid,
-            );
-            fill_screen_circle(
-                image,
-                Vec2::new(top.x + r * 0.55, top.y + r * 0.05),
-                r * 0.58,
-                mid,
-            );
-            fill_screen_circle(image, Vec2::new(top.x, top.y - r * 0.3), r * 0.68, mid);
-            fill_screen_circle(
-                image,
-                Vec2::new(top.x - r * 0.28, top.y - r * 0.38),
-                r * 0.34,
-                highlight,
-            );
-        }
-        TreeKind::Palm => {
-            let r = 10.5 * scale;
-            let frond = shade_color(Color::rgba(40, 128, 58, 235), lit);
-            let frond_light = shade_color(Color::rgba(102, 186, 78, 220), lit);
-            let angles = [-2.65_f32, -2.15, -1.57, -0.99, -0.49];
-            for angle in angles {
-                let end = Vec2::new(
-                    top.x + angle.cos() * r * 1.15,
-                    top.y + angle.sin() * r * 1.05,
-                );
-                draw_screen_line(image, top, end, (r * 0.24).max(1.5), frond);
-                let inner = Vec2::new(
-                    top.x + angle.cos() * r * 0.55,
-                    top.y + angle.sin() * r * 0.5,
-                );
-                draw_screen_line(image, inner, end, (r * 0.1).max(1.0), frond_light);
-            }
-            fill_screen_circle(
-                image,
-                top,
-                (r * 0.28).max(1.0),
-                shade_color(Color::rgba(84, 66, 34, 245), lit),
-            );
-        }
-    }
-}
-
 fn positions(rect: Rect) -> impl Iterator<Item = IVec2> {
     (rect.y..rect.bottom() as i32)
         .flat_map(move |y| (rect.x..rect.right() as i32).map(move |x| IVec2::new(x, y)))
@@ -565,7 +978,15 @@ pub fn render_world(
     let Some(bounds) = camera.visible_tile_bounds(44).intersection(world.bounds()) else {
         return Ok(image);
     };
-    let lights = lighting(world, bounds, sky);
+    let mut lights = lighting(world, bounds, sky);
+    expose_preview(world, &mut lights);
+    if camera.screen_to_world(Vec2::ZERO).y < sky.surface_y {
+        draw_sky(&mut image, &camera, header, sky, cache)?;
+    }
+    let visible = camera.visible_tile_bounds(0).intersection(world.bounds());
+    if let Some(rect) = visible {
+        draw_backgrounds(&mut image, &camera, cache, sky, &lights, rect)?;
+    }
     if let Some(walls) = camera.visible_tile_bounds(1).intersection(world.bounds()) {
         for pos in positions(walls) {
             let cell = world.get(pos).unwrap();
@@ -580,50 +1001,32 @@ pub fn render_world(
                 light: corners(&lights, pos, cell.has_coating(WALL_ILLUMINANT)),
                 ..Default::default()
             };
-            image.blit_sprite_tinted(texture, wall_frame(world, pos), dest, sprite);
+            let (x, y) = vanilla_wall_frame(world, pos);
+            image.blit_sprite_tinted(texture, Rect::new(x.into(), y.into(), 32, 32), dest, sprite);
         }
     }
-    let Some(visible) = camera.visible_tile_bounds(0).intersection(world.bounds()) else {
-        return Ok(image);
-    };
-    let mut white = RgbaImage::new(1, 1);
-    white.fill_gradient(Color::WHITE, Color::WHITE);
-    for pos in positions(visible) {
-        let cell = world.get(pos).unwrap();
-        let dest = destination(&camera, pos, 0.);
-        if !dest.intersects(image.bounds()) {
-            continue;
-        }
-        if let Some(id) = cell
-            .active
-            .filter(|_| !cell.has_coating(coating::INVISIBLE))
-        {
-            let texture = cache.tile(id)?;
-            let tile_light = corners(&lights, pos, cell.has_coating(coating::ILLUMINANT));
-            let sprite = Sprite {
-                tint: if cell.actuated {
-                    Color::rgb(128, 128, 128)
-                } else {
-                    Color::WHITE
-                },
-                light: tile_light,
-                clip: clip(cell.slope),
-                ..Default::default()
+    if let Some(rect) = visible {
+        for pos in positions(rect) {
+            let Some(patch) = liquid_patch(world, pos) else {
+                continue;
             };
-            image.blit_sprite_tinted(texture, tile_frame(world, pos, cell), dest, sprite);
-            if let Some(kind) = tree_kind(cell) {
-                let above = world
-                    .get(IVec2::new(pos.x, pos.y - 1))
-                    .and_then(|above| above.active);
-                if !above.is_some_and(is_tree_trunk) {
-                    // TextureCache currently exposes no named-image loader for
-                    // Images/Tree_Tops_*.xnb; draw a built-in canopy instead.
-                    draw_tree_canopy(&mut image, &camera, pos, kind, tile_light);
-                }
-            }
+            let phase = pos.x.wrapping_add((header.time / 5.) as i32);
+            draw_liquid(
+                &mut image,
+                cache,
+                destination(&camera, pos, 0.),
+                patch,
+                corners(&lights, pos, false),
+                phase,
+            )?;
         }
-        let liquid_light = corners(&lights, pos, false);
-        draw_liquid(&mut image, dest, cell, liquid_light, &white);
+    }
+    // A hallow canopy may extend eight cells above its marker. Cull each sprite
+    // against its own destination before performing any texture lookup.
+    if let Some(tiles) = camera.visible_tile_bounds(8).intersection(world.bounds()) {
+        for pos in positions(tiles) {
+            draw_tile(&mut image, &camera, cache, world, header, pos, &lights)?;
+        }
     }
     Ok(image)
 }
@@ -964,7 +1367,11 @@ mod tests {
         assert_ne!(stone, underworld);
         // The deepest band carries a warm glow.
         assert!(u32::from(underworld[0]) > u32::from(underworld[2]));
-        assert_eq!(image.pixels[..16 * 4], pixel(4).repeat(16));
+        assert_eq!(
+            image.pixels[..16 * 4],
+            sky.sky_gradient().top.to_rgba8().repeat(16)
+        );
+        assert_ne!(pixel(0), sky_pixel);
     }
 
     #[test]

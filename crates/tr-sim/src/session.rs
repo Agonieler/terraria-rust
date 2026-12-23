@@ -15,6 +15,9 @@ use crate::combat::{
     BuffSet, DamageClass, DefenderStats, DifficultyMode, HitRequest, Vitals, resolve_hit,
 };
 use crate::events::{BossProgression, WorldEventNotice, WorldEvents};
+use crate::fishing::{
+    AnglerQuestState, BobberState, CatchOutcome, FishingConditions, FishingSession,
+};
 use crate::framing;
 use crate::inventory::{ItemStack, PlayerInventory};
 use crate::lighting::{
@@ -22,7 +25,15 @@ use crate::lighting::{
     TORCH_LIGHT,
 };
 use crate::liquids::{LiquidSim, LiquidStepStats};
-use crate::npc::{NpcPool, TargetInfo};
+use crate::loot::{
+    DOWNED_BRAIN_OF_CTHULHU, DOWNED_EATER_OF_WORLDS, DOWNED_EYE_OF_CTHULHU, DOWNED_GOLEM,
+    DOWNED_KING_SLIME, DOWNED_MOON_LORD, DOWNED_PLANTERA, DOWNED_QUEEN_BEE, DOWNED_SKELETRON,
+    DOWNED_WALL_OF_FLESH, DropContext, LootDatabase, LootRng, PlayerLuck,
+};
+use crate::mounts_pets::{
+    ActiveMount, FlightState, GrappleState, HookKind, MountId, MountKind, PetSlotState, WingSpec,
+};
+use crate::npc::{Npc, NpcPool, TargetInfo, vanilla_template};
 use crate::physics::{
     DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, TileCollider, TileCollisionKind,
     step_body,
@@ -31,7 +42,7 @@ use crate::player::{MAX_WORLD_ITEMS, WorldItemPool};
 use crate::projectile::{
     ProjAiStyle, Projectile, ProjectileHitEvent, ProjectileHitKind, ProjectilePool,
 };
-use crate::recipes::{CraftingEnvironment, ItemSource, RecipeRegistry};
+use crate::recipes::{CraftingEnvironment, ItemSource, RecipeRegistry, VanillaRecipeBook};
 use crate::shimmer::{ShimmerOutcome, ShimmerTable, resolve_item_shimmer};
 use crate::tiles::{LiquidKind, TILE_SIZE_F32, TileCell, WorldTiles};
 use crate::town::{DefaultHousingClassifier, HousingError, HousingReport, validate_housing};
@@ -214,8 +225,27 @@ pub struct GameSession {
     pub shimmer: ShimmerTable,
     /// Active boss encounter, if any.
     pub active_boss: Option<BossEncounter>,
+    /// Vanilla 1.4.6.2 loot database.
+    pub loot_db: LootDatabase,
+    /// Deterministic RNG used for loot rolls.
+    pub loot_rng: LootRng,
+    /// Active fishing bobber session.
+    pub fishing: FishingSession,
+    /// Angler daily quest and milestone progress.
+    pub angler_quests: AnglerQuestState,
+    /// Active mount, if any.
+    pub active_mount: Option<ActiveMount>,
+    /// Active grappling hook state, if any.
+    pub grapple: Option<GrappleState>,
+    /// Wings and rocket-boot flight state.
+    pub flight: FlightState,
+    /// Normal pet and light pet slots.
+    pub pets: PetSlotState,
+    /// World difficulty mode.
+    pub difficulty: DifficultyMode,
     rng_seed: u64,
     item_use_cooldown: u16,
+    boss_loot_dropped: bool,
 }
 
 struct InventoryItemSource<'a> {
@@ -244,6 +274,11 @@ impl GameSession {
             generated.underworld_y,
         );
         session.rng_seed = generated.seed;
+        session.loot_rng = LootRng::new(generated.seed);
+        session.fishing = FishingSession::new(
+            FishingConditions::default(),
+            generated.seed ^ 0x0046_4953_4849_4E47,
+        );
         session
     }
 
@@ -285,8 +320,18 @@ impl GameSession {
             wiring: WiringEngine::new(),
             shimmer: ShimmerTable::vanilla_defaults(),
             active_boss: None,
+            loot_db: LootDatabase::vanilla_1_4_6(),
+            loot_rng: LootRng::new(0),
+            fishing: FishingSession::new(FishingConditions::default(), 0),
+            angler_quests: AnglerQuestState::new(),
+            active_mount: None,
+            grapple: None,
+            flight: FlightState::default(),
+            pets: PetSlotState::new(),
+            difficulty: DifficultyMode::Classic,
             rng_seed: 0,
             item_use_cooldown: 0,
+            boss_loot_dropped: false,
         };
         session.recompute_light();
         session
@@ -339,7 +384,115 @@ impl GameSession {
         }
         let anchor = player_center(&self.player);
         self.active_boss = Some(BossEncounter::spawn(boss, anchor, 1.0));
+        self.boss_loot_dropped = false;
         true
+    }
+
+    /// Replace the recipe registry with every group and recipe from a decoded
+    /// TRREC1 vanilla recipe book.
+    pub fn load_vanilla_recipe_book(&mut self, book: &VanillaRecipeBook) {
+        self.recipes = RecipeRegistry::from_vanilla_book(book);
+    }
+
+    /// Attempt to craft the recipe at `recipe_index`.
+    pub fn craft(&mut self, recipe_index: usize) -> Option<(ItemId, u16)> {
+        self.craft_recipe(recipe_index)
+    }
+
+    /// Equip a mount archetype, or dismount when `kind` is `None`.
+    pub fn equip_mount(&mut self, kind: Option<MountKind>) {
+        self.active_mount = kind.map(|kind| {
+            let id = match kind {
+                MountKind::Ground => MountId::Basilisk,
+                MountKind::Jump => MountId::Slime,
+                MountKind::Flying => MountId::Ufo,
+                MountKind::Swimming => MountId::Turtle,
+                MountKind::Lava => MountId::LavaShark,
+                MountKind::Minecart => MountId::WoodenMinecart,
+            };
+            ActiveMount::new(id)
+        });
+    }
+
+    /// Equip wings, or unequip them when `wings` is `None`.
+    pub fn equip_wings(&mut self, wings: Option<WingSpec>) {
+        self.flight.set_wing(wings);
+    }
+
+    /// Launch a grappling hook arm toward `direction` from the player.
+    pub fn launch_grapple(&mut self, hook: HookKind, direction: Vec2) -> bool {
+        if !self.player.alive {
+            return false;
+        }
+        let center = player_center(&self.player);
+        let mut state = match self.grapple.take() {
+            Some(existing) if existing.spec.kind == hook => existing,
+            _ => GrappleState::new(hook),
+        };
+        let launched = state.launch_hook(center, direction).is_some();
+        if launched || !state.arms.is_empty() {
+            self.grapple = Some(state);
+        }
+        launched
+    }
+
+    /// Cast a fishing line with the supplied conditions.
+    pub fn cast_fishing_line(&mut self, conditions: FishingConditions) -> bool {
+        if !self.player.alive || !matches!(self.fishing.state(), BobberState::Idle) {
+            return false;
+        }
+        if *self.fishing.conditions() != conditions {
+            let seed = self
+                .rng_seed
+                .wrapping_add(self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                ^ 0x0046_4953_4849_4E47;
+            self.fishing = FishingSession::new(conditions, seed);
+        }
+        self.fishing.set_active_quest(self.angler_quests.current());
+        self.fishing.cast().is_ok()
+    }
+
+    /// Reel in a biting fish and grant its catch to the player.
+    pub fn reel_fishing_line(&mut self) -> Option<CatchOutcome> {
+        if !self.player.alive {
+            return None;
+        }
+        let result = self.fishing.reel_in().ok()?;
+        let outcome = result.outcome;
+        match outcome {
+            CatchOutcome::Item { id, stack, .. } => self.grant_player_item(id, stack),
+            CatchOutcome::QuestFish(id) | CatchOutcome::Crate(id) | CatchOutcome::Junk(id) => {
+                self.grant_player_item(id, 1);
+            }
+            CatchOutcome::BloodMoonEnemy(npc_id) | CatchOutcome::BossSummon(npc_id) => {
+                self.spawn_caught_enemy(npc_id);
+            }
+        }
+        Some(outcome)
+    }
+
+    fn grant_player_item(&mut self, item_id: ItemId, count: u16) {
+        if count == 0 {
+            return;
+        }
+        let max_stack = self.max_stack_for(item_id).max(1);
+        let stack = ItemStack::new(item_id, count, max_stack);
+        if let Some(remainder) = self.player.inventory.pickup_item(stack) {
+            let position = player_center(&self.player);
+            let _ = self
+                .dropped_items
+                .spawn(position, Vec2::new(0.0, -2.0), remainder);
+        }
+    }
+
+    fn spawn_caught_enemy(&mut self, npc_id: tr_core::NpcId) {
+        let template = vanilla_template(npc_id);
+        let center = player_center(&self.player);
+        let position = Vec2::new(
+            center.x - template.width * 0.5,
+            center.y - template.height * 0.5,
+        );
+        let _ = self.npcs.spawn(Npc::new(template, position));
     }
 
     /// Advance the session by one 60 Hz deterministic tick.
@@ -354,8 +507,20 @@ impl GameSession {
             self.rng_seed.wrapping_add(tick.wrapping_mul(0x9E37_79B9)),
         );
 
-        // 2. Player physics and world edits.
+        // 2. Player physics, companions, fishing, and world edits.
         self.step_player(input.move_input);
+        let pet_center = player_center(&self.player);
+        let facing = if self.player.body.velocity.x < -0.01 {
+            -1
+        } else if self.player.body.velocity.x > 0.01 {
+            1
+        } else if input.move_input.move_x < 0.0 {
+            -1
+        } else {
+            1
+        };
+        let _ = self.pets.step_pets(pet_center, facing, 1.0);
+        let _ = self.fishing.step();
         let mut tiles_mined = 0u32;
         let mut tiles_placed = 0u32;
 
@@ -419,26 +584,35 @@ impl GameSession {
             return;
         }
 
-        let params = PhysicsParams::default();
-        if let Some(catalog) = self.catalog.as_ref() {
-            let collider = CatalogTileCollider { catalog };
-            step_body(
-                &mut self.player.body,
-                &self.world,
-                &collider,
-                &params,
-                move_input,
-            );
+        let has_mount = self.active_mount.is_some();
+        let has_wings = self.flight.has_flight();
+        let has_grapple = self
+            .grapple
+            .as_ref()
+            .is_some_and(|grapple| !grapple.arms.is_empty());
+
+        if !has_mount && !has_wings && !has_grapple {
+            let params = PhysicsParams::default();
+            self.step_body_physics(&params, move_input);
         } else {
-            let collider = DefaultTileCollider;
-            step_body(
-                &mut self.player.body,
-                &self.world,
-                &collider,
-                &params,
-                move_input,
-            );
+            if move_input.jump_pressed
+                && let Some(grapple) = self.grapple.as_mut()
+            {
+                grapple.release_on_jump(true);
+            }
+            if has_mount {
+                self.step_mounted_player(move_input);
+                let grounded = self.player.body.on_ground;
+                let _ = self.flight.step_flight(move_input, grounded, 1.0);
+            } else if has_wings {
+                self.step_winged_player(move_input);
+            } else {
+                let params = PhysicsParams::default();
+                self.step_body_physics(&params, move_input);
+            }
+            self.step_grapple_and_pull();
         }
+
         let moving = move_input.move_x != 0.0 || self.player.body.velocity.x.abs() > 0.01;
         self.player.vitals.step_regen(moving, &self.player.buffs);
         self.player.buffs.tick_all();
@@ -446,6 +620,144 @@ impl GameSession {
             self.player.alive = false;
             self.player.respawn_timer = RESPAWN_DELAY_TICKS;
             self.player.body.velocity = Vec2::ZERO;
+            self.fishing.reset();
+            self.grapple = None;
+        }
+    }
+
+    fn step_body_physics(&mut self, params: &PhysicsParams, input: MoveInput) {
+        if let Some(catalog) = self.catalog.as_ref() {
+            let collider = CatalogTileCollider { catalog };
+            step_body(&mut self.player.body, &self.world, &collider, params, input);
+        } else {
+            let collider = DefaultTileCollider;
+            step_body(&mut self.player.body, &self.world, &collider, params, input);
+        }
+    }
+
+    fn step_mounted_player(&mut self, move_input: MoveInput) {
+        let in_water = self.player.body.wet;
+        let in_lava = self.player.body.lava_wet;
+        let in_rain = self.events.weather.is_raining();
+        let grounded = self.player.body.on_ground;
+        let Some(mount) = self.active_mount.as_mut() else {
+            return;
+        };
+        let gravity_scale = mount.spec().gravity_scale;
+        let takeoff = grounded && move_input.jump_pressed && mount.spec().can_fly();
+        let mount_grounded = grounded && !takeoff;
+        let step = mount.step_mount(move_input, in_water, in_lava, in_rain, mount_grounded, 1.0);
+        let mut velocity = step.velocity;
+        if !mount_grounded && !step.jumped && !step.flying && !step.hovering && !step.floating {
+            let params = PhysicsParams::default();
+            velocity.y = (velocity.y + params.gravity * gravity_scale).min(params.max_fall_speed);
+        }
+        self.player.body.velocity = velocity;
+        let params = PhysicsParams {
+            gravity: 0.0,
+            water_gravity: 0.0,
+            max_fall_speed: 1.0e9,
+            water_max_fall: 1.0e9,
+            run_accel: 0.0,
+            run_decel: 0.0,
+            max_run_speed: 1.0e9,
+            jump_speed: 0.0,
+            jump_hold_ticks: 0,
+            honey_drag: 1.0,
+            ..PhysicsParams::default()
+        };
+        let physics_input = MoveInput {
+            move_x: 0.0,
+            jump: false,
+            jump_pressed: false,
+            down: move_input.down,
+        };
+        self.step_body_physics(&params, physics_input);
+        let body_velocity = self.player.body.velocity;
+        let body_grounded = self.player.body.on_ground;
+        if let Some(mount) = self.active_mount.as_mut() {
+            mount.velocity = body_velocity;
+            mount.grounded = body_grounded;
+        }
+    }
+
+    fn step_winged_player(&mut self, move_input: MoveInput) {
+        let grounded = self.player.body.on_ground;
+        let flight = self.flight.step_flight(move_input, grounded, 1.0);
+        if grounded {
+            let params = PhysicsParams::default();
+            self.step_body_physics(&params, move_input);
+        } else if flight.flying || flight.hovering {
+            self.player.body.velocity.y = flight.target_vertical_speed;
+            let base = PhysicsParams::default();
+            let params = PhysicsParams {
+                gravity: 0.0,
+                water_gravity: 0.0,
+                max_fall_speed: 1.0e9,
+                water_max_fall: 1.0e9,
+                max_run_speed: base.max_run_speed * flight.horizontal_speed_multiplier.max(0.0),
+                jump_speed: 0.0,
+                jump_hold_ticks: 0,
+                ..base
+            };
+            let input = MoveInput {
+                move_x: move_input.move_x,
+                jump: false,
+                jump_pressed: false,
+                down: move_input.down,
+            };
+            self.step_body_physics(&params, input);
+        } else if flight.gliding {
+            if self.player.body.velocity.y > flight.fall_speed_cap {
+                self.player.body.velocity.y = flight.fall_speed_cap;
+            }
+            let base = PhysicsParams::default();
+            let cap = flight.fall_speed_cap.max(0.0);
+            let params = PhysicsParams {
+                gravity: 0.0,
+                water_gravity: 0.0,
+                max_fall_speed: cap,
+                water_max_fall: cap,
+                max_run_speed: base.max_run_speed * flight.horizontal_speed_multiplier.max(0.0),
+                jump_speed: 0.0,
+                jump_hold_ticks: 0,
+                ..base
+            };
+            let input = MoveInput {
+                move_x: move_input.move_x,
+                jump: false,
+                jump_pressed: false,
+                down: move_input.down,
+            };
+            self.step_body_physics(&params, input);
+        } else {
+            let params = PhysicsParams::default();
+            self.step_body_physics(&params, move_input);
+        }
+        if self.player.body.on_ground {
+            self.flight.reset_on_ground();
+        }
+    }
+
+    fn step_grapple_and_pull(&mut self) {
+        let player_pos = player_center(&self.player);
+        let pull = if let Some(grapple) = self.grapple.as_mut() {
+            let world = &self.world;
+            let step = grapple.step_grapple(player_pos, |tile| tile_is_solid(world, tile));
+            step.pull
+        } else {
+            Vec2::ZERO
+        };
+        if pull.x != 0.0 || pull.y != 0.0 {
+            self.player.body.position.x += pull.x;
+            self.player.body.position.y += pull.y;
+        }
+        if self
+            .grapple
+            .as_ref()
+            .is_some_and(|grapple| grapple.arms.is_empty())
+        {
+            self.grapple = None;
         }
     }
 
@@ -458,6 +770,10 @@ impl GameSession {
         self.player.vitals.mana_regen_delay = 0;
         self.player.vitals.mana_regen_counter = 0;
         self.player.buffs = BuffSet::new();
+        self.fishing.reset();
+        self.grapple = None;
+        self.flight.reset_on_ground();
+        self.active_mount = None;
     }
 
     fn mine_tile(&mut self, pos: IVec2) -> bool {
@@ -890,6 +1206,20 @@ impl GameSession {
         if friendly {
             return;
         }
+        let has_enemy = self.loot_db.enemy_by_npc(npc_id).is_some();
+        let has_boss = self.loot_db.boss_by_npc(npc_id).is_some();
+        if has_enemy || has_boss {
+            let ctx = self.drop_context();
+            let drops = if has_enemy {
+                self.loot_db.roll_enemy(npc_id, &ctx, &mut self.loot_rng)
+            } else {
+                self.loot_db.roll_boss(npc_id, &ctx, &mut self.loot_rng)
+            };
+            for stack in drops {
+                let _ = self.spawn_dropped_stack(position, Vec2::new(0.0, -2.0), stack);
+            }
+            return;
+        }
         let (drop_raw, count) = match npc_id.get() {
             1 => (23, 1),
             2 => (38, 1),
@@ -899,6 +1229,77 @@ impl GameSession {
         };
         if let Ok(item) = ItemId::new(drop_raw) {
             let _ = self.spawn_dropped_count(position, Vec2::new(0.0, -2.0), item, count);
+        }
+    }
+
+    fn spawn_dropped_stack(
+        &mut self,
+        position: Vec2,
+        velocity: Vec2,
+        mut stack: ItemStack,
+    ) -> bool {
+        if stack.is_empty() {
+            return false;
+        }
+        if stack.max_stack == 0 {
+            stack.max_stack = self.max_stack_for(stack.item_id).max(1);
+        }
+        self.dropped_items.spawn(position, velocity, stack)
+    }
+
+    fn drop_context(&self) -> DropContext {
+        let progression = self.events.progression;
+        let mut downed_bosses = 0u32;
+        if progression.contains(BossProgression::KING_SLIME) {
+            downed_bosses |= DOWNED_KING_SLIME;
+        }
+        if progression.contains(BossProgression::EYE_OF_CTHULHU) {
+            downed_bosses |= DOWNED_EYE_OF_CTHULHU;
+        }
+        if progression.contains(BossProgression::EVIL_BOSS) {
+            downed_bosses |= DOWNED_EATER_OF_WORLDS | DOWNED_BRAIN_OF_CTHULHU;
+        }
+        if progression.contains(BossProgression::QUEEN_BEE) {
+            downed_bosses |= DOWNED_QUEEN_BEE;
+        }
+        if progression.contains(BossProgression::SKELETRON) {
+            downed_bosses |= DOWNED_SKELETRON;
+        }
+        if progression.contains(BossProgression::WALL_OF_FLESH) {
+            downed_bosses |= DOWNED_WALL_OF_FLESH;
+        }
+        if progression.contains(BossProgression::PLANTERA) {
+            downed_bosses |= DOWNED_PLANTERA;
+        }
+        if progression.contains(BossProgression::GOLEM) {
+            downed_bosses |= DOWNED_GOLEM;
+        }
+        if progression.contains(BossProgression::MOON_LORD) {
+            downed_bosses |= DOWNED_MOON_LORD;
+        }
+        DropContext {
+            difficulty: self.difficulty,
+            hardmode: progression.is_hardmode(),
+            player_luck: PlayerLuck::new()
+                .with_lantern_night(self.events.lantern_night)
+                .total(),
+            biome_flags: 0,
+            is_day: self.events.day_time,
+            is_blood_moon: self.events.blood_moon,
+            is_eclipse: self.events.solar_eclipse,
+            downed_bosses,
+            player_count: 1,
+        }
+    }
+
+    fn drop_boss_loot(&mut self, kind: BossKind, position: Vec2) {
+        let Some(npc_id) = boss_loot_npc_id(kind) else {
+            return;
+        };
+        let ctx = self.drop_context();
+        let drops = self.loot_db.roll_boss(npc_id, &ctx, &mut self.loot_rng);
+        for stack in drops {
+            let _ = self.spawn_dropped_stack(position, Vec2::new(0.0, -2.0), stack);
         }
     }
 
@@ -934,15 +1335,36 @@ impl GameSession {
         let is_day = self.events.day_time;
         let mut shots: Vec<BossProjectileSpawn> = Vec::new();
         let mut milestone = None;
+        let mut defeated_loot = None;
+        let loot_already_dropped = self.boss_loot_dropped;
         if let Some(boss) = self.active_boss.as_mut() {
             let was_alive = boss.phase.is_alive();
             shots = boss.step(center, target_alive, is_day, true);
-            if was_alive && matches!(boss.phase, BossPhase::Defeated) {
-                milestone = boss_milestone(boss.kind);
+            if matches!(boss.phase, BossPhase::Defeated) {
+                if was_alive {
+                    milestone = boss_milestone(boss.kind);
+                }
+                if !loot_already_dropped {
+                    let position = boss
+                        .parts
+                        .first()
+                        .map(|part| {
+                            Vec2::new(
+                                part.position.x + part.width * 0.5,
+                                part.position.y + part.height * 0.5,
+                            )
+                        })
+                        .unwrap_or(center);
+                    defeated_loot = Some((boss.kind, position));
+                }
             }
         }
         for shot in shots {
             self.spawn_boss_projectile(shot);
+        }
+        if let Some((kind, position)) = defeated_loot {
+            self.boss_loot_dropped = true;
+            self.drop_boss_loot(kind, position);
         }
         if let Some(milestone) = milestone {
             self.events.defeat_boss(milestone)
@@ -1941,6 +2363,32 @@ fn enqueue_liquid_neighbors(liquids: &mut LiquidSim, world: &WorldTiles, pos: IV
     }
 }
 
+fn tile_is_solid(world: &WorldTiles, tile: IVec2) -> bool {
+    world
+        .get(tile)
+        .is_some_and(|cell| cell.active.is_some() && !cell.actuated)
+}
+
+fn boss_loot_npc_id(kind: BossKind) -> Option<tr_core::NpcId> {
+    Some(match kind {
+        BossKind::KingSlime => crate::loot::NPC_KING_SLIME,
+        BossKind::EyeOfCthulhu => crate::loot::NPC_EYE_OF_CTHULHU,
+        BossKind::EaterOfWorlds => crate::loot::NPC_EATER_OF_WORLDS,
+        BossKind::BrainOfCthulhu => crate::loot::NPC_BRAIN_OF_CTHULHU,
+        BossKind::QueenBee => crate::loot::NPC_QUEEN_BEE,
+        BossKind::Skeletron => crate::loot::NPC_SKELETRON,
+        BossKind::WallOfFlesh => crate::loot::NPC_WALL_OF_FLESH,
+        BossKind::TheTwins => crate::loot::NPC_THE_TWINS,
+        BossKind::TheDestroyer => crate::loot::NPC_THE_DESTROYER,
+        BossKind::SkeletronPrime => crate::loot::NPC_SKELETRON_PRIME,
+        BossKind::Plantera => crate::loot::NPC_PLANTERA,
+        BossKind::Golem => crate::loot::NPC_GOLEM,
+        BossKind::LunaticCultist => crate::loot::NPC_LUNATIC_CULTIST,
+        BossKind::MoonLord => crate::loot::NPC_MOON_LORD,
+        BossKind::CelestialPillars => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2630,5 +3078,251 @@ mod tests {
         let before = session.projectiles.active_count();
         assert!(session.use_item_at(bow, Vec2::new(1.0, 0.0)));
         assert_eq!(session.projectiles.active_count(), before + 1);
+    }
+
+    fn flat_session(width: usize, height: usize, floor_y: i32, spawn_x: i32) -> GameSession {
+        let mut world = WorldTiles::new(width, height);
+        for x in 0..width as i32 {
+            world.set_tile(IVec2::new(x, floor_y), tile(0));
+        }
+        GameSession::from_tiles(
+            world,
+            IVec2::new(spawn_x, floor_y - 1),
+            floor_y / 2,
+            floor_y,
+            height as i32 - 1,
+        )
+    }
+
+    fn synthetic_trrec1_book(
+        output: u16,
+        output_count: u16,
+        ingredient: u16,
+        ingredient_count: u16,
+    ) -> VanillaRecipeBook {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TRREC1\0\0");
+        bytes.extend_from_slice(&tr_core::CUR_RELEASE.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&output.to_le_bytes());
+        bytes.extend_from_slice(&output_count.to_le_bytes());
+        bytes.push(0);
+        bytes.push(1);
+        bytes.extend_from_slice(&ingredient.to_le_bytes());
+        bytes.extend_from_slice(&ingredient_count.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.push(0);
+        VanillaRecipeBook::decode_binary(&bytes).expect("synthetic TRREC1 should decode")
+    }
+
+    #[test]
+    fn npc_death_spawns_vanilla_loot_database_drops() {
+        let mut session = flat_session(30, 20, 15, 10);
+        let slime_id = NpcId::new(1).unwrap();
+        let template = vanilla_template(slime_id);
+        let npc = Npc::new(template, Vec2::new(200.0, 100.0));
+        assert_eq!(session.npcs.spawn(npc), Some(0));
+
+        session.apply_npc_hit(0, 10_000, Vec2::ZERO);
+        assert!(!session.npcs.get(0).unwrap().active);
+        let has_gel = session
+            .dropped_items
+            .items
+            .iter()
+            .any(|entry| entry.active && entry.stack.item_id == item(23));
+        let has_copper = session
+            .dropped_items
+            .items
+            .iter()
+            .any(|entry| entry.active && entry.stack.item_id == item(71));
+        assert!(has_gel, "blue slime should drop gel from LootDatabase");
+        assert!(has_copper, "blue slime should drop copper coins");
+    }
+
+    #[test]
+    fn load_vanilla_recipe_book_enables_crafting_inside_session() {
+        let mut session = flat_session(20, 14, 10, 5);
+        let book = synthetic_trrec1_book(8, 3, 9, 1);
+        assert_eq!(book.recipes().len(), 1);
+
+        session.load_vanilla_recipe_book(&book);
+        assert_eq!(session.recipes.len(), 1);
+        assert!(!session.recipes.is_empty());
+
+        let wood = item(9);
+        let torch = item(8);
+        let torches_before = session.player.inventory.count_item(torch);
+        assert!(
+            session
+                .player
+                .inventory
+                .pickup_item(ItemStack::new(wood, 1, 999))
+                .is_none()
+        );
+        assert_eq!(session.craft(0), Some((torch, 3)));
+        assert_eq!(
+            session.player.inventory.count_item(torch),
+            torches_before + 3
+        );
+        assert_eq!(session.player.inventory.count_item(wood), 0);
+    }
+
+    #[test]
+    fn grapple_hook_launches_latches_and_pulls_in_session_step() {
+        let mut session = flat_session(30, 20, 15, 10);
+        for y in 8..=14 {
+            assert!(session.world.set_tile(IVec2::new(14, y), tile(1)));
+        }
+        let start_x = session.player.body.position.x;
+        assert!(session.launch_grapple(HookKind::GrapplingHook, Vec2::new(1.0, 0.0)));
+
+        let mut latched = false;
+        for _ in 0..20 {
+            session.step(SessionInput::default());
+            if session
+                .grapple
+                .as_ref()
+                .is_some_and(|grapple| grapple.latched_count() > 0)
+            {
+                latched = true;
+                break;
+            }
+        }
+        assert!(latched, "grapple arm should latch onto the wall tile");
+        let latched_x = session.player.body.position.x;
+        for _ in 0..5 {
+            session.step(SessionInput::default());
+        }
+        assert!(
+            session.player.body.position.x > latched_x,
+            "latched grapple should pull the player toward the wall"
+        );
+        assert!(session.player.body.position.x > start_x);
+    }
+
+    #[test]
+    fn fishing_cast_wait_bite_reel_adds_catch_to_inventory() {
+        let mut session = flat_session(20, 14, 10, 5);
+        let conditions = FishingConditions {
+            rod_power: 1000,
+            bait_power: 10,
+            pond_size: 300,
+            ..FishingConditions::default()
+        };
+        assert!(session.cast_fishing_line(conditions));
+        assert!(matches!(
+            session.fishing.state(),
+            BobberState::Casting { .. }
+        ));
+
+        let mut bit = false;
+        for _ in 0..1000 {
+            session.step(SessionInput::default());
+            if matches!(session.fishing.state(), BobberState::Biting { .. }) {
+                bit = true;
+                break;
+            }
+        }
+        assert!(bit, "fishing bobber should reach Biting");
+        let pending = match session.fishing.state() {
+            BobberState::Biting { pending_catch, .. } => pending_catch,
+            _ => panic!("expected biting state"),
+        };
+        let caught_item = pending.item_id().expect("default water catch is an item");
+        let before = session.player.inventory.count_item(caught_item);
+        let outcome = session
+            .reel_fishing_line()
+            .expect("reel should land the pending catch");
+        assert_eq!(outcome, pending);
+        assert!(session.player.inventory.count_item(caught_item) > before);
+    }
+
+    #[test]
+    fn mount_and_wings_equip_and_step_in_session() {
+        let mut session = flat_session(40, 40, 20, 10);
+        assert!(session.player.body.on_ground);
+
+        session.equip_mount(Some(MountKind::Jump));
+        assert_eq!(
+            session.active_mount.as_ref().unwrap().id.kind(),
+            MountKind::Jump
+        );
+        let start_x = session.player.body.position.x;
+        for _ in 0..10 {
+            session.step(SessionInput {
+                move_input: MoveInput {
+                    move_x: 1.0,
+                    ..MoveInput::default()
+                },
+                ..SessionInput::default()
+            });
+        }
+        assert!(session.player.body.position.x > start_x + 5.0);
+
+        session.equip_mount(Some(MountKind::Flying));
+        let start_y = session.player.body.position.y;
+        session.step(SessionInput {
+            move_input: MoveInput {
+                jump: true,
+                jump_pressed: true,
+                ..MoveInput::default()
+            },
+            ..SessionInput::default()
+        });
+        assert!(session.player.body.position.y < start_y);
+        assert!(session.active_mount.as_ref().unwrap().flying);
+        session.equip_mount(None);
+        assert!(session.active_mount.is_none());
+
+        let mut session = flat_session(40, 40, 20, 10);
+        session.equip_wings(Some(WingSpec::BASIC_WINGS));
+        assert!(session.flight.has_flight());
+        assert_eq!(
+            session.flight.flight_ticks_remaining,
+            WingSpec::BASIC_WINGS.flight_time_ticks
+        );
+
+        session.step(SessionInput {
+            move_input: MoveInput {
+                jump: true,
+                jump_pressed: true,
+                ..MoveInput::default()
+            },
+            ..SessionInput::default()
+        });
+        let jump_y = session.player.body.position.y;
+        let mut flew = false;
+        for _ in 0..10 {
+            session.step(SessionInput {
+                move_input: MoveInput {
+                    jump: true,
+                    ..MoveInput::default()
+                },
+                ..SessionInput::default()
+            });
+            flew |= session.flight.flying;
+        }
+        assert!(flew, "wings should sustain flight while jump is held");
+        assert!(session.player.body.position.y < jump_y);
+        assert!(session.flight.flight_ticks_remaining < session.flight.max_flight_ticks);
+
+        let mut landed = false;
+        for _ in 0..200 {
+            session.step(SessionInput::default());
+            if session.player.body.on_ground && !session.flight.flying && !session.flight.hovering {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "player should land after releasing wings");
+        assert_eq!(
+            session.flight.flight_ticks_remaining,
+            session.flight.max_flight_ticks
+        );
+        session.equip_wings(None);
+        assert!(!session.flight.has_flight());
     }
 }

@@ -93,6 +93,258 @@ pub fn compute_neighbor_mask(
     mask
 }
 
+const CARDINALS: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+
+/// Release 329 wall source origin in pixels. All wall types join. The
+/// exposed edges extend into the 8-pixel apron of the 32-pixel sprite.
+pub fn vanilla_wall_frame(world: &WorldTiles, pos: IVec2) -> (i16, i16) {
+    if world.get(pos).and_then(|c| c.wall).is_none() {
+        return (0, 0);
+    }
+    let mut mask = 0;
+    for (i, (dx, dy)) in CARDINALS.into_iter().enumerate() {
+        if world
+            .get(IVec2::new(pos.x + dx, pos.y + dy))
+            .is_some_and(|c| c.wall.is_some())
+        {
+            mask |= 1 << i;
+        }
+    }
+    let v = frame_variant(pos);
+    // The extra nine interior cells have no apron on any side.
+    let (col, row) = if mask == NeighborMask::ALL {
+        match (pos.x & 1, pos.y & 1) {
+            (0, 0) => (1 + v, 1),
+            (1, 1) => (6 + v, 1),
+            (0, _) => (10, v),
+            _ => (11, v),
+        }
+    } else {
+        terrain_frame_coords(mask, v)
+    };
+    (col * 36, row * 36)
+}
+
+// A transition is painted on only one side of a join. The other tile's
+// ordinary connected frame runs right up to it. The color baked into the
+// transition cells depends on the sheet (e.g. mud has a stone border).
+fn substrate(id: u16) -> Option<u16> {
+    match id {
+        0 | 60 | 70 => Some(59),
+        59 | 179..=183 | 381 => Some(1),
+        161 | 163 | 164 | 200 => Some(147),
+        1
+        | 2
+        | 6..=9
+        | 22
+        | 23
+        | 25
+        | 30
+        | 37..=41
+        | 43..=49
+        | 53
+        | 56..=58
+        | 63..=68
+        | 75
+        | 76
+        | 107..=109
+        | 111
+        | 112
+        | 116..=123
+        | 140
+        | 145..=148
+        | 150..=157
+        | 166..=169
+        | 175..=177
+        | 190
+        | 196
+        | 199
+        | 203
+        | 204
+        | 211
+        | 221..=224
+        | 234
+        | 408
+        | 409 => Some(0),
+        _ => None,
+    }
+}
+
+fn grass(id: u16) -> bool {
+    matches!(id, 2 | 23 | 60 | 70 | 109 | 179..=183 | 199 | 381)
+}
+
+fn material(id: u16) -> u16 {
+    if grass(id) {
+        substrate(id).unwrap_or(id)
+    } else if matches!(id, 63..=68) {
+        1 // gem-bearing stone
+    } else {
+        id
+    }
+}
+
+fn joins(a: u16, b: u16) -> bool {
+    let (a, b) = (material(a), material(b));
+    a == b
+        || substrate(a) == Some(b)
+        || substrate(b) == Some(a)
+        || matches!(
+            (a.min(b), a.max(b)),
+            (
+                1,
+                6..=9
+                | 22
+                | 40
+                | 53
+                | 56
+                | 107
+                | 108
+                | 111
+                | 123
+                | 147
+                | 166..=169
+                | 204
+                | 221..=223,
+            )
+        )
+}
+
+// Both masks use NeighborMask order (U,D,L,R). 'joined' includes the
+// substrate. 'blend' selects the sides that actually paint a transition.
+// Columns 13..15 contain the four transitions opposite an open edge.
+fn merge_coords(joined: u8, blend: u8, v: i16) -> Option<(i16, i16)> {
+    Some(match (joined, blend) {
+        (15, 1) => (8 + v, 6),
+        (15, 2) => (8 + v, 5),
+        (15, 3) => (8 + v, 10),
+        (15, 4) => (9, 7 + v),
+        (15, 5) => (2, 5 + 2 * v),
+        (15, 6) => (2, 6 + 2 * v),
+        (15, 7) => (12, 5 + v),
+        (15, 8) => (8, 7 + v),
+        (15, 9) => (3, 5 + 2 * v),
+        (15, 10) => (3, 6 + 2 * v),
+        (15, 11) => (12, 8 + v),
+        (15, 12) => (10, 7 + v),
+        (15, 13) => (11, 5 + v),
+        (15, 14) => (11, 8 + v),
+        (15, 15) => (6 + v, 11),
+        (14, 2) => (13 + v, 0),
+        (13, 1) => (13 + v, 1),
+        (11, 8) => (13 + v, 2),
+        (7, 4) => (13 + v, 3),
+        (14, 4) => (v, 11),
+        (14, 8) => (3 + v, 11),
+        (13, 4) => (v, 12),
+        (13, 8) => (3 + v, 12),
+        (11, 2) => (4, 5 + v),
+        (7, 2) => (5, 5 + v),
+        (11, 1) => (4, 8 + v),
+        (7, 1) => (5, 8 + v),
+        (3, 1) => (7, 8 + v),
+        (3, 2) => (7, 5 + v),
+        (3, 3) => (6, 12 + v),
+        (12, 4) => (v, 14),
+        (12, 8) => (3 + v, 14),
+        (12, 12) => (9 + v, 11),
+        (1, 1) => (6, 8 + v),
+        (2, 2) => (6, 5 + v),
+        (4, 4) => (v, 13),
+        (8, 8) => (3 + v, 13),
+        _ => return None,
+    })
+}
+
+// Grass and moss sheets grow toward air. Their inner corners are reversed
+// relative to the mineral sheets. Bits in 'open' are NW, NE, SW, SE.
+fn grass_coords(joined: u8, blend: u8, open: u8, v: i16) -> (i16, i16) {
+    match (joined, blend) {
+        (15, _) => match open {
+            1 => (3, 6 + 2 * v),
+            2 => (2, 6 + 2 * v),
+            4 => (3, 5 + 2 * v),
+            8 => (2, 5 + 2 * v),
+            3 => (6 + v, 1),
+            12 => (6 + v, 2),
+            5 => (10, v),
+            10 => (11, v),
+            0 => (6 + v, 11),
+            _ => (8 + 3 * v, 13),
+        },
+        (14, 14) => (2 + v, 15),
+        (13, 13) => (2 + v, 16),
+        (11, 11) => (0, 15 + v),
+        (7, 7) => (1, 15 + v),
+        (14, b) if b & 12 != 0 => (if b & 4 != 0 { v } else { 3 + v }, 11),
+        (13, b) if b & 12 != 0 => (if b & 4 != 0 { v } else { 3 + v }, 12),
+        (11 | 7, b) if b & 3 != 0 => (
+            if joined == 11 { 4 } else { 5 },
+            if b & 2 != 0 { 5 + v } else { 8 + v },
+        ),
+        (3 | 12 | 1 | 2 | 4 | 8, _) => {
+            merge_coords(joined, blend, v).unwrap_or_else(|| terrain_frame_coords(joined, v))
+        }
+        _ => terrain_frame_coords(joined, v),
+    }
+}
+
+/// Release 329 source origin in pixels for terrain without a stored frame.
+/// This read-only query never replaces the saved frames of furniture or trees.
+pub fn vanilla_tile_frame(world: &WorldTiles, pos: IVec2) -> (i16, i16) {
+    let Some(id) = world.get(pos).and_then(|c| c.active).map(TileId::get) else {
+        return (0, 0);
+    };
+    let neighbor = |dx, dy| {
+        world
+            .get(IVec2::new(pos.x + dx, pos.y + dy))
+            .and_then(|c| c.active)
+            .map(TileId::get)
+    };
+    let base = substrate(id);
+    let is_base =
+        |other| other != id && base == Some(material(other)) && !(grass(id) && grass(other));
+    let mut joined = 0;
+    let mut blend = 0;
+    for (i, (dx, dy)) in CARDINALS.into_iter().enumerate() {
+        if let Some(other) = neighbor(dx, dy).filter(|&other| joins(id, other)) {
+            joined |= 1 << i;
+            if is_base(other) {
+                blend |= 1 << i;
+            }
+        }
+    }
+    let v = frame_variant(pos);
+    let mut open = 0;
+    let mut diagonal = 0u8;
+    if joined == NeighborMask::ALL && base.is_some() {
+        for (i, (dx, dy)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
+            match neighbor(dx, dy) {
+                Some(other) if is_base(other) => diagonal |= 1 << i,
+                Some(other) if joins(id, other) => {}
+                _ => open |= 1 << i,
+            }
+        }
+    }
+    let (x, y) = if grass(id) {
+        grass_coords(joined, blend, open, v)
+    } else if let Some(coords) = merge_coords(joined, blend, v) {
+        coords
+    } else if diagonal != 0 && blend == 0 {
+        let corner = diagonal.trailing_zeros() as i16;
+        (1 - corner % 2, 6 - corner / 2 + 2 * v)
+    } else {
+        match open {
+            3 => (6 + v, 1),
+            12 => (6 + v, 2),
+            5 => (10, v),
+            10 => (11, v),
+            _ => terrain_frame_coords(joined, v),
+        }
+    };
+    (x * FRAME_STEP, y * FRAME_STEP)
+}
+
 /// Recompute and store the terrain frame for one cell.
 ///
 /// Tiles are grouped by equal [`TileId`]. Inactive cells reset their frame to

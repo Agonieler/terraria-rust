@@ -8,10 +8,34 @@ use tr_assets::xnb::{self, Asset};
 use tr_core::{TileId, WallId};
 use tr_render::software::RgbaImage;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Sheet {
+    Background(u16),
+    TreeTops(u16),
+    TreeBranches(u16),
+    Liquid(u16),
+    Sun,
+    Cloud(u16),
+}
+
+impl Sheet {
+    fn file_name(self) -> String {
+        match self {
+            Self::Background(id) => format!("Background_{id}.xnb"),
+            Self::TreeTops(id) => format!("Tree_Tops_{id}.xnb"),
+            Self::TreeBranches(id) => format!("Tree_Branches_{id}.xnb"),
+            Self::Liquid(id) => format!("Liquid_{id}.xnb"),
+            Self::Sun => "Sun.xnb".into(),
+            Self::Cloud(id) => format!("Cloud_{id}.xnb"),
+        }
+    }
+}
+
 pub struct TextureCache {
     images: PathBuf,
     tiles: HashMap<TileId, RgbaImage>,
     walls: HashMap<WallId, RgbaImage>,
+    scenery: HashMap<Sheet, Option<RgbaImage>>,
 }
 
 impl TextureCache {
@@ -20,6 +44,7 @@ impl TextureCache {
             images: content_dir.as_ref().join("Images"),
             tiles: HashMap::new(),
             walls: HashMap::new(),
+            scenery: HashMap::new(),
         }
     }
 
@@ -39,6 +64,60 @@ impl TextureCache {
                 Ok(entry.insert(load(&self.images.join(format!("Wall_{}.xnb", id.get())))?))
             }
         }
+    }
+
+    // Cache absent optional sheets too. A missing water texture would
+    // otherwise trigger a filesystem lookup for each wet cell every frame.
+    fn scenery(&mut self, key: Sheet) -> Result<&RgbaImage> {
+        let value = match self.scenery.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let value = match load(&self.images.join(key.file_name())) {
+                    Ok(mut image) => {
+                        if key == Sheet::Liquid(14) && image.height == 72 {
+                            // The second half is a grayscale emission mask.
+                            // Convert it once to white with coverage for the
+                            // straight-alpha software compositor.
+                            for pixel in
+                                image.pixels[36 * image.width as usize * 4..].chunks_exact_mut(4)
+                            {
+                                let alpha = pixel[0];
+                                pixel.copy_from_slice(&[255, 255, 255, alpha]);
+                            }
+                        }
+                        Some(image)
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                entry.insert(value)
+            }
+        };
+        value.as_ref().ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    pub fn background(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Background(id))
+    }
+
+    pub fn tree_tops(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::TreeTops(id))
+    }
+
+    pub fn tree_branches(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::TreeBranches(id))
+    }
+
+    pub fn liquid(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Liquid(id))
+    }
+
+    pub fn sun(&mut self) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Sun)
+    }
+
+    pub fn cloud(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Cloud(id))
     }
 
     /// Unique decoded tile and wall sheets, respectively.
