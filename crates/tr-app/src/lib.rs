@@ -12,6 +12,7 @@ pub mod live_client;
 pub mod play_ui;
 pub mod renderer;
 pub mod save_bridge;
+pub mod save_manager;
 pub mod texture_cache;
 pub mod ui_renderer;
 pub mod world_bridge;

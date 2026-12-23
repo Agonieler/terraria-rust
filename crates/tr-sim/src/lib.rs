@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod achievements;
 pub mod ai_styles;
 pub mod bosses;
 pub mod catalog;
@@ -14,7 +15,9 @@ pub mod combat;
 pub mod events;
 pub mod fishing;
 pub mod framing;
+pub mod furniture;
 pub mod hardmode;
+pub mod invasions;
 pub mod inventory;
 pub mod item_behaviors;
 pub mod lighting;
