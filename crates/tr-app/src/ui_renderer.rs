@@ -140,6 +140,10 @@ impl Layout {
         if ui.minimap.is_some_and(|m| !m.fullscreen) && rows > 0 {
             columns += 3;
         }
+        // Leave the center of the world and the lower touch controls visible.
+        if inventory && craft.is_some() && !chest && !shop {
+            rows = rows.max(31);
+        }
         let pitch = (width as i32 / columns)
             .min(height as i32 / ((rows + 2) / 2))
             .clamp(1, 56);
@@ -689,7 +693,17 @@ impl Panels<'_> {
     }
 
     fn crafting(&mut self, l: &Layout, v: CraftingPanelView<'_>) -> io::Result<()> {
-        self.heading(l.header(l.craft_y), "Crafting", ICE);
+        let total = v.entries.len();
+        let heading = if total > COLUMNS {
+            format!(
+                "Crafting  {}-{} / {total}",
+                v.scroll_offset.saturating_add(1),
+                v.scroll_offset.saturating_add(COLUMNS).min(total)
+            )
+        } else {
+            "Crafting".to_owned()
+        };
+        self.heading(l.header(l.craft_y), &heading, ICE);
         for (i, e) in v
             .entries
             .iter()
@@ -911,7 +925,16 @@ fn map_area(image: &RgbaImage, l: &Layout, ui: &FullUiScene<'_>, map: MinimapVie
     let width = right.saturating_sub(left).min(w / 3).min(252);
     let height = (h / 3).min(180);
     let pad = (width.min(height) / 6).min(12);
-    let area = inset(Rect::new((right - width) as i32, 0, width, height), pad);
+    // The collapsed HUD has life and mana icons along the top edge.
+    let top = if inventory || panels {
+        0
+    } else {
+        (h / 8).min(92)
+    };
+    let area = inset(
+        Rect::new((right - width) as i32, top as i32, width, height),
+        pad,
+    );
     if area.is_empty() {
         return area;
     }

@@ -286,17 +286,13 @@ pub struct GameSession {
     boss_loot_dropped: bool,
 }
 
-struct InventoryItemSource<'a> {
-    inventory: &'a mut PlayerInventory,
-}
-
-impl ItemSource for InventoryItemSource<'_> {
+impl ItemSource for PlayerInventory {
     fn count_item(&self, id: ItemId) -> u32 {
-        self.inventory.count_item(id)
+        PlayerInventory::count_item(self, id)
     }
 
     fn consume_item(&mut self, id: ItemId, count: u32) -> bool {
-        self.inventory.consume_item(id, count)
+        PlayerInventory::consume_item(self, id, count)
     }
 }
 
@@ -641,6 +637,16 @@ impl GameSession {
     /// TRREC1 vanilla recipe book.
     pub fn load_vanilla_recipe_book(&mut self, book: &VanillaRecipeBook) {
         self.recipes = RecipeRegistry::from_vanilla_book(book);
+    }
+
+    /// Use the same neighborhood for recipe previews and craft transactions.
+    pub fn crafting_environment(&self) -> CraftingEnvironment {
+        CraftingEnvironment::scan_around(
+            &self.world,
+            player_tile(&self.player),
+            CRAFT_RADIUS_X,
+            CRAFT_RADIUS_Y,
+        )
     }
 
     /// Attempt to craft the recipe at `recipe_index`.
@@ -1424,19 +1430,18 @@ impl GameSession {
     }
 
     fn craft_recipe(&mut self, recipe_index: usize) -> Option<(ItemId, u16)> {
-        let center = player_tile(&self.player);
-        let environment =
-            CraftingEnvironment::scan_around(&self.world, center, CRAFT_RADIUS_X, CRAFT_RADIUS_Y);
-        let result = {
-            let mut source = InventoryItemSource {
-                inventory: &mut self.player.inventory,
-            };
-            self.recipes.craft(recipe_index, &mut source, &environment)
-        }?;
-        let (item_id, count) = result;
-        let max_stack = self.max_stack_for(item_id);
-        let stack = ItemStack::new(item_id, count, max_stack);
-        let _ = self.player.inventory.pickup_item(stack);
+        let environment = self.crafting_environment();
+        // Consumption can free a slot. Commit both changes only if the
+        // complete output fits, including recipes producing multiple items.
+        let mut inventory = self.player.inventory.clone();
+        let (item_id, count) = self
+            .recipes
+            .craft(recipe_index, &mut inventory, &environment)?;
+        let stack = ItemStack::new(item_id, count, self.max_stack_for(item_id));
+        if inventory.pickup_item(stack).is_some() {
+            return None;
+        }
+        self.player.inventory = inventory;
         Some((item_id, count))
     }
 

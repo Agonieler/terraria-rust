@@ -39,7 +39,7 @@ covers optional, target-specific, build, and dev dependencies.
 | `tr-core` | None |
 | `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-ui` | `tr-core` only |
 | `tr-render` | `tr-core`, optional `wgpu` under `gpu` |
-| `tr-app` | `tr-core`, `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-render`, `tr-ui`. Optional under `gpu` are `wgpu`, `winit`, `pollster` and Android-only `android-activity` |
+| `tr-app` | `tr-core`, `tr-assets`, `tr-format`, `tr-protocol`, `tr-sim`, `tr-render`, `tr-ui`. Optional under `gpu` are `wgpu`, `winit`, `pollster`, `cpal` and Android-only `android-activity` |
 | `tr-prepare` | `tr-core`, `tr-assets` |
 | `tr-harness` | `tr-core`, `tr-format`, `tr-protocol`, `tr-sim` |
 

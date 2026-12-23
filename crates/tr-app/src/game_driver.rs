@@ -10,6 +10,7 @@
 use crate::audio::{AudioClip, AudioMixer, PlayParams, SoundClipId};
 use crate::live_client::LiveClient;
 use crate::renderer::{RenderActor, RenderHud, RenderProjectile, SceneOverlay};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tr_core::{Color, IVec2, ItemId, Rect, TileId, Vec2};
 use tr_protocol::packet::PacketMessage;
 use tr_render::Camera2D;
@@ -483,7 +484,7 @@ pub struct GameDriver {
     /// Active camera transform in world pixels.
     pub camera: Camera2D,
     /// Software stereo mixer for triggered sound effects.
-    pub audio: AudioMixer,
+    pub audio: Arc<Mutex<AudioMixer>>,
     /// Fixed-timestep leftover accumulator in seconds.
     pub accumulator: f32,
     /// Whether simulation stepping is paused.
@@ -534,7 +535,7 @@ impl GameDriver {
             ui,
             touch,
             camera: Camera2D::new(Vec2::ZERO, 1.0, viewport),
-            audio: AudioMixer::new(),
+            audio: Arc::new(Mutex::new(AudioMixer::new())),
             accumulator: 0.0,
             paused: false,
             tick_count,
@@ -583,9 +584,15 @@ impl GameDriver {
         self.paused
     }
 
+    /// Lock only for the duration of a mixer operation. Simulation and
+    /// rendering never hold this lock across a frame.
+    pub fn mixer(&self) -> MutexGuard<'_, AudioMixer> {
+        self.audio.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Register an audio clip for one driver sound slot.
     pub fn register_sound(&mut self, event: DriverSound, clip: AudioClip) -> SoundClipId {
-        let id = self.audio.register_clip(clip);
+        let id = self.mixer().register_clip(clip);
         self.sounds.set_sound(event, Some(id));
         id
     }
@@ -618,7 +625,7 @@ impl GameDriver {
             }
             None => PlayParams::new(),
         };
-        self.audio.play_sfx(clip, params)
+        self.mixer().play_sfx(clip, params)
     }
 
     /// Current selected biome music zone, if music has been evaluated yet.
@@ -635,7 +642,7 @@ impl GameDriver {
         }
         self.current_music_zone = Some(zone);
         let clip = self.sounds.music(zone);
-        self.audio.set_music_track(clip, MUSIC_CROSSFADE_SECONDS);
+        self.mixer().set_music_track(clip, MUSIC_CROSSFADE_SECONDS);
     }
 
     /// Add or refresh a decaying screen shake in viewport pixels.
@@ -990,7 +997,7 @@ impl GameDriver {
 
     /// Render interleaved stereo 16-bit PCM from the owned audio mixer.
     pub fn mix_audio(&mut self, out_i16_stereo: &mut [i16]) {
-        self.audio.mix_frames(out_i16_stereo);
+        self.mixer().mix_frames(out_i16_stereo);
     }
 
     /// Sync HUD vitals, buffs, hotbar, boss bar, and debug tick from the session.
@@ -1756,7 +1763,7 @@ mod tests {
                 .get(target)
                 .is_some_and(|cell| cell.active.is_none())
         );
-        assert_eq!(driver.audio.active_voice_count(), 1);
+        assert_eq!(driver.mixer().active_voice_count(), 1);
 
         // Select torches and place one back into the empty tile.
         driver.session.player.inventory.select_hotbar(3);
@@ -1775,7 +1782,7 @@ mod tests {
                 .get(target)
                 .is_some_and(|cell| cell.active.is_some())
         );
-        assert_eq!(driver.audio.active_voice_count(), 2);
+        assert_eq!(driver.mixer().active_voice_count(), 2);
 
         // Quick-heal uses a healing potion and triggers the heal sound.
         driver.session.player.vitals.life = 40;
@@ -1790,7 +1797,7 @@ mod tests {
         );
         assert_eq!(result.ticks, 1);
         assert_eq!(driver.session.player.vitals.life, 90);
-        assert_eq!(driver.audio.active_voice_count(), 3);
+        assert_eq!(driver.mixer().active_voice_count(), 3);
 
         let mut mixed = [0i16; 64];
         driver.mix_audio(&mut mixed);
@@ -1821,7 +1828,7 @@ mod tests {
     #[test]
     fn audio_bindings_trigger_mining_jump_and_hurt_pcm() {
         let mut driver = GameDriver::with_viewport(test_session(), Rect::new(0, 0, 320, 240));
-        let sfx = driver.audio.register_clip(audible_clip());
+        let sfx = driver.mixer().register_clip(audible_clip());
         let mut bindings = DriverAudioBindings::default();
         bindings.set_sound(DriverSound::TileMined, Some(sfx));
         bindings.set_sound(DriverSound::Jump, Some(sfx));
@@ -1842,28 +1849,28 @@ mod tests {
         };
         let result = driver.step_frame(FIXED_DT, FrameControl::Desktop(mine));
         assert_eq!(result.tiles_mined, 1);
-        assert_eq!(driver.audio.active_voice_count(), 1);
+        assert_eq!(driver.mixer().active_voice_count(), 1);
 
         let mut mined_pcm = [0i16; 64];
         driver.mix_audio(&mut mined_pcm);
         assert!(mined_pcm.iter().any(|&sample| sample != 0));
 
-        let voices_before_jump = driver.audio.active_voice_count();
+        let voices_before_jump = driver.mixer().active_voice_count();
         let jump = RawDesktopInput {
             jump_held: true,
             jump_just_pressed: true,
             ..RawDesktopInput::default()
         };
         driver.step_frame(FIXED_DT, FrameControl::Desktop(jump));
-        assert!(driver.audio.active_voice_count() > voices_before_jump);
+        assert!(driver.mixer().active_voice_count() > voices_before_jump);
 
         let listener = player_center(&driver.session);
-        let voices_before_hurt = driver.audio.active_voice_count();
+        let voices_before_hurt = driver.mixer().active_voice_count();
         assert!(driver.trigger_sound(
             DriverSound::PlayerHurt,
             Some(Vec2::new(listener.x + 480.0, listener.y)),
         ));
-        assert!(driver.audio.active_voice_count() > voices_before_hurt);
+        assert!(driver.mixer().active_voice_count() > voices_before_hurt);
 
         let mut panned_pcm = [0i16; 256];
         driver.mix_audio(&mut panned_pcm);
@@ -1878,10 +1885,10 @@ mod tests {
             channels: 1,
             samples: vec![4_000; 512],
         };
-        let day = driver.audio.register_clip(clip.clone());
-        let underworld = driver.audio.register_clip(clip.clone());
-        let boss = driver.audio.register_clip(clip.clone());
-        let night = driver.audio.register_clip(clip);
+        let day = driver.mixer().register_clip(clip.clone());
+        let underworld = driver.mixer().register_clip(clip.clone());
+        let boss = driver.mixer().register_clip(clip.clone());
+        let night = driver.mixer().register_clip(clip);
         let mut bindings = DriverAudioBindings::default();
         bindings.set_music(MusicZone::OverworldDay, Some(day));
         bindings.set_music(MusicZone::OverworldNight, Some(night));

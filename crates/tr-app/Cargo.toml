@@ -9,7 +9,7 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-gpu = ["tr-render/gpu", "dep:wgpu", "dep:winit", "dep:pollster", "dep:android-activity"]
+gpu = ["tr-render/gpu", "dep:wgpu", "dep:winit", "dep:pollster", "dep:cpal", "dep:android-activity"]
 
 [dependencies]
 tr-core.workspace = true
@@ -22,6 +22,7 @@ tr-ui.workspace = true
 wgpu = { workspace = true, optional = true }
 winit = { version = "0.30", features = ["android-native-activity"], optional = true }
 pollster = { version = "1", optional = true }
+cpal = { version = "0.18.2", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"], optional = true }

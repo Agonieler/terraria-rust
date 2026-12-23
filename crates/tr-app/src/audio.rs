@@ -268,11 +268,7 @@ fn decode_ms_adpcm(
         return Err("ADPCM data is not block aligned".into());
     }
     let payload_bytes = block_align - header_bytes;
-    if payload_bytes % channel_count != 0 {
-        return Err("ADPCM block payload is not channel aligned".into());
-    }
-    let bytes_per_channel = payload_bytes / channel_count;
-    let block_samples = 2 + bytes_per_channel * 2;
+    let block_samples = 2 + payload_bytes * 2 / channel_count;
 
     let mut samples = Vec::with_capacity(
         (data.len() / block_align.max(1)).saturating_mul(block_samples * channel_count),
@@ -280,11 +276,13 @@ fn decode_ms_adpcm(
     for block in data.chunks_exact(block_align) {
         let mut states = Vec::with_capacity(channel_count);
         for channel in 0..channel_count {
-            let base = channel * 7;
-            let predictor = block[base];
-            let delta = i16::from_le_bytes([block[base + 1], block[base + 2]]);
-            let sample1 = i16::from_le_bytes([block[base + 3], block[base + 4]]);
-            let sample2 = i16::from_le_bytes([block[base + 5], block[base + 6]]);
+            // MS ADPCM stores each header field for every channel in turn.
+            let predictor = block[channel];
+            let field = |index: usize| {
+                let i = channel_count + 2 * (index * channel_count + channel);
+                i16::from_le_bytes([block[i], block[i + 1]])
+            };
+            let (delta, sample1, sample2) = (field(0), field(1), field(2));
             if delta <= 0 {
                 return Err("invalid ADPCM block delta".into());
             }
@@ -303,23 +301,10 @@ fn decode_ms_adpcm(
             samples.push(state.sample1 as i16);
         }
 
-        let payload = &block[header_bytes..];
-        for pair_index in 0..bytes_per_channel {
-            let mut first = [0i16; 2];
-            let mut second = [0i16; 2];
-            for channel in 0..channel_count {
-                let byte = payload[pair_index * channel_count + channel];
-                let high = states[channel].expand(byte >> 4);
-                let low = states[channel].expand(byte & 0x0f);
-                first[channel] = high;
-                second[channel] = low;
-            }
-            for &value in &first[..channel_count] {
-                samples.push(value);
-            }
-            for &value in &second[..channel_count] {
-                samples.push(value);
-            }
+        // High/low nibbles are successive mono samples or one stereo pair.
+        for &byte in &block[header_bytes..] {
+            samples.push(states[0].expand(byte >> 4));
+            samples.push(states[channel_count - 1].expand(byte & 0x0f));
         }
     }
 
@@ -921,6 +906,13 @@ mod tests {
         };
         let from_xwb = AudioClip::from_xwb_entry(&entry).unwrap();
         assert_eq!(from_xwb.samples, clip.samples);
+    }
+
+    #[test]
+    fn stereo_adpcm_has_paired_header_fields_and_independent_histories() {
+        let block = [0, 0, 16, 0, 32, 0, 100, 0, 200, 0, 10, 0, 20, 0, 0x1f, 0x00];
+        let clip = decode_ms_adpcm(&block, 2, 44100, block.len(), &MS_ADPCM_COEFFS).unwrap();
+        assert_eq!(clip.samples, [10, 20, 100, 200, 116, 168, 116, 168]);
     }
 
     #[test]

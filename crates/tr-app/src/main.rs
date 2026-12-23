@@ -23,9 +23,16 @@ const USAGE: &str = "tr-app play --content-dir <Content> [--world <wld>] [--cata
 tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]
 tr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]
 tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <trcat>] [--recipes <trrec>] [--ticks 30] [--width 1280] [--height 720] [--zoom 2.0]
+tr-app ui-demo --content-dir <Content> --world <wld> --catalog <trcat> --recipes <trrec> --out <png> [--mobile] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy)]
+enum Demo {
+    Play { ticks: u32 },
+    Ui { mobile: bool },
+}
 
 enum Source {
     Save(PathBuf),
@@ -33,7 +40,7 @@ enum Source {
         world: PathBuf,
         catalog: Option<PathBuf>,
         recipes: Option<PathBuf>,
-        ticks: u32,
+        mode: Demo,
     },
     Live {
         host: String,
@@ -298,13 +305,15 @@ struct Options {
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
-        let (live, demo) = match args.next().as_deref().and_then(|s| s.to_str()) {
-            Some("render-world") => (false, false),
-            Some("live-render") => (true, false),
-            Some("play-demo") => (false, true),
+        let command = args.next().ok_or(USAGE)?;
+        let mut demo = match command.to_str() {
+            Some("render-world" | "live-render") => None,
+            Some("play-demo") => Some(Demo::Play { ticks: 30 }),
+            Some("ui-demo") => Some(Demo::Ui { mobile: false }),
             _ => return Err(USAGE.into()),
         };
-        let (mut catalog, mut recipes, mut ticks) = (None, None, 30u32);
+        let live = command == "live-render";
+        let (mut catalog, mut recipes) = (None, None);
         let mut host = None;
         let mut config = LiveClientConfig::default();
         let mut timeout_ms = 15000u64;
@@ -313,6 +322,12 @@ impl Options {
         let (mut x, mut y) = (None, None);
         while let Some(key) = args.next() {
             let key = key.to_str().ok_or("invalid option")?;
+            if let Some(Demo::Ui { mobile }) = &mut demo
+                && key == "--mobile"
+            {
+                *mobile = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {key}"))?;
@@ -320,9 +335,13 @@ impl Options {
             match key {
                 "--content-dir" => content = Some(value.into()),
                 "--world" if !live => world = Some(PathBuf::from(value)),
-                "--catalog" if demo => catalog = Some(value.into()),
-                "--recipes" if demo => recipes = Some(value.into()),
-                "--ticks" if demo => ticks = value.to_string_lossy().parse().map_err(invalid)?,
+                "--catalog" if demo.is_some() => catalog = Some(value.into()),
+                "--recipes" if demo.is_some() => recipes = Some(value.into()),
+                "--ticks" if matches!(demo, Some(Demo::Play { .. })) => {
+                    demo = Some(Demo::Play {
+                        ticks: value.to_string_lossy().parse().map_err(invalid)?,
+                    });
+                }
                 "--host" if live => host = Some(value.into_string().map_err(|_| "invalid host")?),
                 "--name" if live => {
                     config.player_name = value.into_string().map_err(|_| "invalid name")?
@@ -333,8 +352,12 @@ impl Options {
                 "--out" => out = Some(value.into()),
                 "--width" => width = value.to_string_lossy().parse().map_err(invalid)?,
                 "--height" => height = value.to_string_lossy().parse().map_err(invalid)?,
-                "--x" if !demo => x = Some(value.to_string_lossy().parse().map_err(invalid)?),
-                "--y" if !demo => y = Some(value.to_string_lossy().parse().map_err(invalid)?),
+                "--x" if demo.is_none() => {
+                    x = Some(value.to_string_lossy().parse().map_err(invalid)?)
+                }
+                "--y" if demo.is_none() => {
+                    y = Some(value.to_string_lossy().parse().map_err(invalid)?)
+                }
                 "--zoom" => {
                     zoom = value
                         .to_string_lossy()
@@ -361,12 +384,16 @@ impl Options {
                     config,
                     timeout: Duration::from_millis(timeout_ms),
                 }
-            } else if demo {
+            } else if let Some(mode) = demo {
+                if matches!(mode, Demo::Ui { .. }) {
+                    catalog.as_ref().ok_or("missing --catalog")?;
+                    recipes.as_ref().ok_or("missing --recipes")?;
+                }
                 Source::Demo {
                     world: world.ok_or("missing --world")?,
                     catalog,
                     recipes,
-                    ticks,
+                    mode,
                 }
             } else {
                 Source::Save(world.ok_or("missing --world")?)
@@ -387,9 +414,9 @@ impl Options {
                 ref world,
                 ref catalog,
                 ref recipes,
-                ticks,
+                mode,
             } => {
-                return demo::run(&self, world, catalog.as_deref(), recipes.as_deref(), ticks);
+                return demo::run(&self, world, catalog.as_deref(), recipes.as_deref(), mode);
             }
             Source::Save(path) => (
                 WorldSnapshot::from_world(&World::decode(&fs::read(path)?)?)?,
@@ -603,6 +630,86 @@ mod demo {
         Ok(())
     }
 
+    // Progression supplies are only for the UI showcase. Keep the play-demo
+    // loadout and normal world saves untouched.
+    fn stock_inventory(session: &mut GameSession) -> AppResult<()> {
+        let items = [
+            (11, 36),
+            (12, 48),
+            (13, 20),
+            (14, 32),
+            (19, 10),
+            (20, 8),
+            (21, 16),
+            (22, 24),
+            (86, 15),
+            (75, 10),
+            (177, 6),
+            (178, 7),
+            (179, 5),
+            (180, 3),
+            (181, 4),
+            (182, 2),
+            (999, 3),
+            (31, 16),
+            (150, 22),
+            (183, 36),
+            (166, 12),
+            (167, 4),
+            (168, 16),
+            (282, 30),
+            (965, 40),
+            (36, 1),
+            (33, 1),
+            (35, 1),
+            (48, 1),
+            (49, 1),
+            (50, 1),
+            (84, 1),
+            (96, 1),
+            (98, 1),
+            (120, 1),
+            (122, 1),
+            (190, 1),
+            (188, 5),
+            (189, 4),
+            (1661, 3),
+            (71, 66),
+            (72, 27),
+            (73, 14),
+            (74, 2),
+            (40, 250),
+            (41, 99),
+            (97, 150),
+            (47, 53),
+        ];
+        let stack = |id, count: u16| -> AppResult<_> {
+            let id = ItemId::new(id)?;
+            let limit = session
+                .catalog()
+                .and_then(|c| c.item(id))
+                .ok_or("missing demo item")?
+                .max_stack;
+            Ok(Some(ItemStack::new(id, count.min(limit), limit)))
+        };
+        let supplies = items
+            .into_iter()
+            .map(|(id, count)| stack(id, count))
+            .collect::<AppResult<Vec<_>>>()?;
+        let equipment = [89, 80, 76, 54, 53, 158, 159, 187].map(|id| stack(id, 1));
+        let inv = &mut session.player.inventory;
+        inv.slots[HOTBAR.len()..].copy_from_slice(&supplies);
+        for (slot, item) in inv
+            .armor
+            .iter_mut()
+            .chain(&mut inv.accessories)
+            .zip(equipment)
+        {
+            *slot = item?;
+        }
+        Ok(())
+    }
+
     fn advance(session: &mut GameSession, ticks: u32) {
         // The NPC and dropped-item pools treat every active cell as a
         // collider. Exclude local non-solid decorations during physics
@@ -634,7 +741,7 @@ mod demo {
         world: &Path,
         catalog: Option<&Path>,
         recipes: Option<&Path>,
-        ticks: u32,
+        mode: Demo,
     ) -> AppResult<()> {
         let catalog = catalog.map(load_catalog).transpose()?;
         let world = World::decode(&fs::read(world)?)?;
@@ -651,13 +758,24 @@ mod demo {
             println!("Loaded {recipes} recipes in {groups} groups");
         }
         populate(&mut session)?;
+        let ticks = match mode {
+            Demo::Play { ticks } => ticks,
+            Demo::Ui { .. } => {
+                stock_inventory(&mut session)?;
+                30
+            }
+        };
         advance(&mut session, ticks);
         header.time = session.events.time;
         header.daytime = session.events.day_time;
         header.blood_moon = session.events.blood_moon;
         header.eclipse = session.events.solar_eclipse;
         header.moon_phase = i32::from(session.events.moon_phase.index());
-        let scene = EntityScene::from_session(&session);
+        let mut scene = EntityScene::from_session(&session);
+        if matches!(mode, Demo::Ui { .. }) {
+            // The expanded bag replaces the compact hotbar.
+            scene.hud = None;
+        }
         let feet = session.player.body.position + Vec2::new(10., 42.);
         let camera = Camera2D::new(
             feet - Vec2::new(0., 48.),
@@ -667,13 +785,32 @@ mod demo {
         let mut cache = TextureCache::new(&opts.content);
         let mut image = render_world(&session.world, &header, camera, &mut cache)?;
         render_entity_scene(&mut image, &camera, &mut cache, &scene)?;
+        let tick = session.tick;
+        if let Demo::Ui { mobile } = mode {
+            use tr_app::{
+                game_driver::GameDriver,
+                play_ui::{PlayUi, touch_layout},
+                ui_renderer::render_full_ui,
+            };
+            let mut ui = PlayUi::new(&session);
+            let mut driver = GameDriver::with_viewport(session, camera.viewport);
+            driver.ui.inventory.open = true;
+            driver.ui.map.set_mode(tr_ui::MapMode::Minimap);
+            driver.touch.set_layout(touch_layout(camera.viewport));
+            ui.update(&mut driver, mobile, Vec2::ZERO);
+            render_full_ui(&mut image, &mut cache, &ui.scene(&driver))?;
+            println!(
+                "{} craftable recipes at spawn",
+                driver.ui.inventory.recipe_count
+            );
+        }
         fs::write(&opts.out, encode_png(&image))?;
         println!(
             "{} (seed {}, release {}), tick {}, player feet ({}, {}), {} NPCs, {} drops, {}x{} @ {}x -> {}",
             header.name,
             header.seed,
             tr_core::CUR_RELEASE,
-            session.tick,
+            tick,
             feet.x,
             feet.y,
             scene.npcs.len(),
@@ -788,7 +925,7 @@ impl AudioOptions {
                     bank.entries.len()
                 )
             })?;
-            let clip = decode_track(entry)?;
+            let clip = AudioClip::from_xwb_entry(entry)?;
             println!(
                 "Music #{} ({:?}, {}-bit, {} Hz, {} ch, {} frames)",
                 self.music_index,
@@ -828,62 +965,6 @@ impl AudioOptions {
         );
         Ok(())
     }
-}
-
-// XACT stereo MS ADPCM stores both predictors, both deltas, both first
-// samples, then both second samples. Each subsequent byte is one L/R pair.
-// Feed the existing mono decoder two independent streams so each channel
-// retains its own predictor history.
-fn decode_track(entry: &tr_assets::xwb::Entry<'_>) -> AppResult<tr_app::audio::AudioClip> {
-    use tr_app::audio::AudioClip;
-    use tr_assets::xwb::{Codec, Entry, MiniFormat};
-
-    let fmt = entry.format;
-    if fmt.codec != Codec::Adpcm || fmt.channels != 2 {
-        return Ok(AudioClip::from_xwb_entry(entry)?);
-    }
-    let align = fmt.block_align as usize;
-    if align < 14 || align % 2 != 0 || entry.data.len() % align != 0 {
-        return Err("invalid stereo ADPCM block size".into());
-    }
-    let channel = |side: usize| -> Result<AudioClip, String> {
-        let mut mono = Vec::with_capacity(entry.data.len() / 2);
-        for block in entry.data.chunks_exact(align) {
-            mono.push(block[side]);
-            for offset in [2, 6, 10] {
-                let i = offset + 2 * side;
-                mono.extend_from_slice(&block[i..i + 2]);
-            }
-            for pair in block[14..].chunks_exact(2) {
-                mono.push(if side == 0 {
-                    (pair[0] & 0xf0) | (pair[1] >> 4)
-                } else {
-                    (pair[0] << 4) | (pair[1] & 0x0f)
-                });
-            }
-        }
-        AudioClip::from_xwb_entry(&Entry {
-            data: &mono,
-            format: MiniFormat {
-                channels: 1,
-                block_align: fmt.block_align / 2,
-                ..fmt
-            },
-            ..*entry
-        })
-    };
-    let left = channel(0)?;
-    let right = channel(1)?;
-    Ok(AudioClip {
-        sample_rate: fmt.sample_rate,
-        channels: 2,
-        samples: left
-            .samples
-            .into_iter()
-            .zip(right.samples)
-            .flat_map(|(l, r)| [l, r])
-            .collect(),
-    })
 }
 
 #[cfg(all(feature = "gpu", not(target_os = "android")))]

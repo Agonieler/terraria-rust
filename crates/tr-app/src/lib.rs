@@ -1,12 +1,15 @@
 //! Shared desktop and Android shell for headless previews and optional GPU play.
 
 pub mod audio;
+#[cfg(feature = "gpu")]
+pub mod audio_output;
 pub mod entity_renderer;
 pub mod game_driver;
 pub mod gpu_scene;
 #[cfg(feature = "gpu")]
 pub mod gpu_shell;
 pub mod live_client;
+pub mod play_ui;
 pub mod renderer;
 pub mod save_bridge;
 pub mod texture_cache;

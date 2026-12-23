@@ -2,11 +2,14 @@
 //! one resume interval. A suspended application retains its session and cache.
 
 use crate::{
-    entity_renderer::{EntityScene, render_entity_scene},
+    audio_output::{LiveAudioOutput, load_bindings},
+    entity_renderer::EntityScene,
     game_driver::{FIXED_DT, FrameControl, GameDriver, RawDesktopInput},
-    renderer::render_world,
+    gpu_scene::GpuSceneCompiler,
+    play_ui::{PlayUi, touch_layout},
     save_bridge::world_to_session,
     texture_cache::TextureCache,
+    ui_renderer::render_full_ui,
 };
 use std::{
     collections::BTreeMap,
@@ -17,7 +20,7 @@ use std::{
 };
 use tr_core::{NpcId, Rect, Vec2};
 use tr_format::world::{World, WorldHeader};
-use tr_render::{gpu::WgpuRenderer, software::RgbaImage};
+use tr_render::{atlas::CompiledFrame, gpu::WgpuRenderer, software::RgbaImage};
 use tr_sim::{
     catalog::GameCatalog,
     npc::{Npc, vanilla_template},
@@ -25,7 +28,7 @@ use tr_sim::{
     session::GameSession,
     worldgen::{EvilKind, WorldGenConfig, WorldSize, generate_world},
 };
-use tr_ui::{ControlLayout, Touch};
+use tr_ui::{MapMode, Touch};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -108,6 +111,8 @@ struct PlaySession {
     driver: GameDriver,
     header: WorldHeader,
     cache: TextureCache,
+    compiler: GpuSceneCompiler,
+    ui: PlayUi,
 }
 
 impl PlaySession {
@@ -168,9 +173,12 @@ impl PlaySession {
         let mut driver =
             GameDriver::with_viewport(session, Rect::new(0, 0, config.width, config.height));
         driver.set_zoom(config.zoom);
+        load_bindings(&mut driver, &config.content_dir);
         Ok(Self {
+            ui: PlayUi::new(&driver.session),
             driver,
             header,
+            compiler: GpuSceneCompiler::new(),
             cache: TextureCache::new(&config.content_dir),
         })
     }
@@ -178,10 +186,13 @@ impl PlaySession {
     fn resize(&mut self, size: PhysicalSize<u32>) {
         self.driver
             .set_viewport(Rect::new(0, 0, size.width, size.height));
-        self.driver.touch.set_layout(touch_layout(size));
+        self.driver
+            .touch
+            .set_layout(touch_layout(self.driver.viewport));
+        self.driver.ui.touch = self.driver.touch.clone();
     }
 
-    fn render(&mut self) -> std::io::Result<RgbaImage> {
+    fn compile(&mut self) -> std::io::Result<CompiledFrame> {
         let session = &self.driver.session;
         let clock = &session.events;
         self.header.time = clock.time;
@@ -190,7 +201,6 @@ impl PlaySession {
         self.header.eclipse = clock.solar_eclipse;
         self.header.moon_phase = clock.moon_phase.index().into();
         let camera = self.driver.camera;
-        let mut image = render_world(&session.world, &self.header, camera, &mut self.cache)?;
         let mut scene = EntityScene::from_session(session);
         let player = &mut scene.players[0];
         player.facing_right = self.driver.effective_facing_right();
@@ -203,35 +213,18 @@ impl PlaySession {
             0
         };
         player.body_frame = player.leg_frame;
-        render_entity_scene(&mut image, &camera, &mut self.cache, &scene)?;
-        Ok(image)
+        if self.driver.ui.inventory.open {
+            scene.hud = None;
+        }
+        self.compiler.compile_frame(
+            &session.world,
+            &self.header,
+            camera,
+            self.driver.viewport,
+            &mut self.cache,
+            Some(&scene),
+        )
     }
-}
-
-// The default tr-ui layout uses an 800 x 440 reference viewport. Anchor the
-// two sticks to their nearest edges on wider displays.
-fn touch_layout(size: PhysicalSize<u32>) -> ControlLayout {
-    let mut layout = ControlLayout::default();
-    let (w, h) = (size.width as f32, size.height as f32);
-    let scale = (w / 800.).min(h / 440.);
-    for stick in [&mut layout.move_stick, &mut layout.aim_stick] {
-        stick.center.x = if stick.center.x < 400. {
-            stick.center.x * scale
-        } else {
-            w - (800. - stick.center.x) * scale
-        };
-        stick.center.y = h - (440. - stick.center.y) * scale;
-        stick.radius *= scale;
-        stick.deadzone *= scale;
-        stick.swipe_up_threshold *= scale;
-        stick.swipe_down_threshold *= scale;
-    }
-    for button in &mut layout.buttons {
-        button.center.x *= w / 800.;
-        button.center.y *= h / 440.;
-        button.radius *= scale;
-    }
-    layout
 }
 
 #[derive(Default)]
@@ -243,6 +236,8 @@ struct Input {
     // one update has seen it, followed by an empty release frame.
     taps: BTreeMap<u64, Vec2>,
     mobile: bool,
+    touch_active: bool,
+    ui_contacts: BTreeMap<u64, (Vec2, Instant)>,
 }
 
 impl Input {
@@ -274,7 +269,19 @@ impl Input {
         }
     }
 
-    fn mouse(&mut self, button: MouseButton, down: bool) {
+    fn mouse(&mut self, button: MouseButton, down: bool, game: &mut PlaySession) {
+        self.touch_active = false;
+        if down
+            && matches!(button, MouseButton::Left | MouseButton::Right)
+            && game.ui.click(
+                &mut game.driver,
+                self.desktop.cursor_screen,
+                button == MouseButton::Right,
+            )
+        {
+            self.desktop.primary_held = false;
+            return;
+        }
         match button {
             MouseButton::Left => {
                 self.desktop.primary_held = down;
@@ -285,16 +292,60 @@ impl Input {
         }
     }
 
-    fn scroll(&mut self, delta: MouseScrollDelta) {
+    fn scroll(&mut self, delta: MouseScrollDelta, driver: &mut GameDriver) {
         self.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => f64::from(y),
             MouseScrollDelta::PixelDelta(pos) => pos.y / 40.,
         };
-        self.desktop.scroll_delta = self.desktop.scroll_delta.saturating_add(self.wheel as i32);
+        if driver.ui.inventory.open && !driver.paused {
+            driver
+                .ui
+                .inventory
+                .scroll_recipes((self.wheel as i32).saturating_neg());
+        } else if !driver.paused
+            && !matches!(driver.ui.map.mode, MapMode::Overlay | MapMode::Fullscreen)
+        {
+            self.desktop.scroll_delta = self.desktop.scroll_delta.saturating_add(self.wheel as i32);
+        }
         self.wheel = self.wheel.fract();
     }
 
-    fn touch(&mut self, id: u64, phase: TouchPhase, pos: Vec2) {
+    fn touch(&mut self, id: u64, phase: TouchPhase, pos: Vec2, game: &mut PlaySession) {
+        self.touch_active = true;
+        let driver = &mut game.driver;
+        if phase == TouchPhase::Started {
+            let layout = driver.touch.layout();
+            let control =
+                layout.hit_test_button(pos).is_some() || layout.hit_test_stick(pos).is_some();
+            if driver.paused
+                || (!control
+                    && (driver.ui.inventory.open
+                        || matches!(driver.ui.map.mode, MapMode::Overlay | MapMode::Fullscreen)))
+            {
+                self.ui_contacts.insert(id, (pos, Instant::now()));
+            }
+        }
+        // Keep a UI gesture captured until release, even across a stick.
+        if let Some(&(start, time)) = self.ui_contacts.get(&id) {
+            self.desktop.cursor_screen = pos;
+            if matches!(phase, TouchPhase::Cancelled | TouchPhase::Ended) {
+                self.ui_contacts.remove(&id);
+                if phase == TouchPhase::Ended {
+                    let pitch = (driver.viewport.height as f32 / 16.).clamp(12., 56.);
+                    let delta = start - pos;
+                    if delta.length_squared() < (pitch * 0.6).powi(2) {
+                        game.ui
+                            .click(driver, start, time.elapsed() >= Duration::from_millis(450));
+                    } else if driver.ui.inventory.open && !driver.paused {
+                        driver
+                            .ui
+                            .inventory
+                            .scroll_recipes((delta.x / pitch).round() as i32);
+                    }
+                }
+            }
+            return;
+        }
         match phase {
             TouchPhase::Started => {
                 self.contacts.insert(id, pos);
@@ -347,6 +398,7 @@ struct Display {
     device: wgpu::Device,
     config: wgpu::SurfaceConfiguration,
     renderer: WgpuRenderer,
+    overlay: Option<RgbaImage>,
 }
 
 impl Display {
@@ -378,6 +430,21 @@ impl Display {
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .ok_or("unsupported surface")?;
+        // Sprite tints and light multipliers use display-space RGB, as does
+        // the software compositor. Prefer a matching UNORM swapchain.
+        if let Some(format) = surface
+            .get_capabilities(&adapter)
+            .formats
+            .into_iter()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
+        {
+            config.format = format;
+        }
         config.present_mode = wgpu::PresentMode::Fifo;
         let info = adapter.get_info();
         eprintln!("GPU {:?} ({})", info.backend, info.name);
@@ -388,6 +455,7 @@ impl Display {
             device,
             config,
             renderer,
+            overlay: None,
         })
     }
 
@@ -413,7 +481,15 @@ impl Display {
         self.config.width > 0 && self.config.height > 0
     }
 
-    fn present(&mut self, image: &RgbaImage) -> Result<(), String> {
+    fn present(
+        &mut self,
+        game: &mut PlaySession,
+        mobile: bool,
+        pointer: Vec2,
+    ) -> Result<(), String> {
+        let compiled = game
+            .compile()
+            .map_err(|e| format!("compiling scene: {e}"))?;
         let output = match self.surface.get_current_texture() {
             Ok(output) => output,
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
@@ -424,7 +500,28 @@ impl Display {
             Err(e) => return Err(format!("acquiring frame: {e}")),
         };
         let view = output.texture.create_view(&Default::default());
-        self.renderer.present_rgba(&view, image);
+        self.renderer
+            .present_compiled_frame(&view, &compiled, &mut game.compiler.atlas);
+        let driver = &mut game.driver;
+        let changed = game.ui.update(driver, mobile, pointer);
+        if driver.paused || driver.ui.inventory.open || driver.ui.map.is_visible() || mobile {
+            if changed || self.overlay.is_none() {
+                let v = driver.viewport;
+                let overlay = self
+                    .overlay
+                    .get_or_insert_with(|| RgbaImage::new(v.width, v.height));
+                if overlay.bounds() != v {
+                    *overlay = RgbaImage::new(v.width, v.height);
+                } else {
+                    overlay.pixels.fill(0);
+                }
+                render_full_ui(overlay, &mut game.cache, &game.ui.scene(driver))
+                    .map_err(|e| format!("drawing UI: {e}"))?;
+                self.renderer.present_rgba_overlay(&view, overlay);
+            } else {
+                self.renderer.redraw_rgba_overlay(&view);
+            }
+        }
         self.window.pre_present_notify();
         output.present();
         Ok(())
@@ -437,7 +534,7 @@ pub struct TerrariaApp {
     display: Option<Display>,
     input: Input,
     last_step: Instant,
-    next_frame: Instant,
+    audio: Option<LiveAudioOutput>,
     error: Option<String>,
 }
 
@@ -451,7 +548,7 @@ impl TerrariaApp {
             display: None,
             input: Input::default(),
             last_step: now,
-            next_frame: now,
+            audio: None,
             error: None,
         })
     }
@@ -462,7 +559,6 @@ impl TerrariaApp {
             if display.drawable() {
                 self.game.resize(size);
                 self.last_step = Instant::now();
-                self.next_frame = self.last_step;
                 display.window.request_redraw();
             }
         }
@@ -487,17 +583,13 @@ impl TerrariaApp {
             driver.step_frame(dt, self.input.frame(driver.viewport));
             self.last_step = now;
         }
-        let remaining = if driver.paused {
-            FIXED_DT
-        } else {
-            FIXED_DT - driver.accumulator
-        };
-        self.next_frame = self.last_step + Duration::from_secs_f32(remaining.max(0.));
-        let image = self
-            .game
-            .render()
-            .map_err(|e| format!("rendering frame: {e}"))?;
-        display.present(&image)
+        // The UI state has already applied toggle intents in step_frame.
+        driver.ui.take_commands();
+        display.present(
+            &mut self.game,
+            cfg!(target_os = "android") || self.input.touch_active,
+            self.input.desktop.cursor_screen,
+        )
     }
 
     fn fail(&mut self, events: &ActiveEventLoop, message: String) {
@@ -521,6 +613,9 @@ impl ApplicationHandler for TerrariaApp {
         match display {
             Ok(display) => {
                 let size = display.window.inner_size();
+                self.audio = LiveAudioOutput::try_start(self.game.driver.audio.clone())
+                    .map_err(|error| eprintln!("Audio unavailable, continuing silently: {error}"))
+                    .ok();
                 self.display = Some(display);
                 self.resize(size);
             }
@@ -531,6 +626,7 @@ impl ApplicationHandler for TerrariaApp {
     fn suspended(&mut self, _events: &ActiveEventLoop) {
         // Android invalidates the native window as soon as this callback returns.
         self.display = None;
+        self.audio = None;
         self.release_input();
     }
 
@@ -544,6 +640,7 @@ impl ApplicationHandler for TerrariaApp {
             WindowEvent::Focused(false) => self.release_input(),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    self.input.touch_active = false;
                     self.input.key(code, event.state.is_pressed());
                 }
             }
@@ -551,13 +648,16 @@ impl ApplicationHandler for TerrariaApp {
                 self.input.desktop.cursor_screen = Vec2::new(position.x as f32, position.y as f32);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.input.mouse(button, state.is_pressed())
+                self.input.mouse(button, state.is_pressed(), &mut self.game)
             }
-            WindowEvent::MouseWheel { delta, .. } => self.input.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.input.scroll(delta, &mut self.game.driver)
+            }
             WindowEvent::Touch(touch) => self.input.touch(
                 touch.id,
                 touch.phase,
                 Vec2::new(touch.location.x as f32, touch.location.y as f32),
+                &mut self.game,
             ),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
@@ -573,12 +673,10 @@ impl ApplicationHandler for TerrariaApp {
             events.set_control_flow(ControlFlow::Wait);
             return;
         };
-        if Instant::now() >= self.next_frame {
-            display.window.request_redraw();
-            events.set_control_flow(ControlFlow::Wait);
-        } else {
-            events.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
-        }
+        // FIFO presentation follows the display refresh rate. Keep simulation
+        // fixed at 60 Hz, including on high-refresh displays.
+        display.window.request_redraw();
+        events.set_control_flow(ControlFlow::Poll);
     }
 }
 

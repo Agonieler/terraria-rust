@@ -15,7 +15,7 @@ ALLOWED = {
 }
 GPU_DEPS = {
     "tr-render": {"wgpu"},
-    "tr-app": {"wgpu", "winit", "pollster", "android-activity"},
+    "tr-app": {"wgpu", "winit", "pollster", "cpal", "android-activity"},
 }
 
 

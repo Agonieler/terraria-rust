@@ -135,7 +135,7 @@ impl Pipeline {
     fn submit(
         &self,
         view: &wgpu::TextureView,
-        clear: wgpu::Color,
+        load: wgpu::LoadOp<wgpu::Color>,
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) {
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -146,7 +146,7 @@ impl Pipeline {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -228,6 +228,15 @@ pub struct GpuFramebufferBlitter {
 
 impl GpuFramebufferBlitter {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Self::with_blend(device, queue, format, None)
+    }
+
+    fn with_blend(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+    ) -> Self {
         Self {
             pipeline: Pipeline::new(
                 device,
@@ -236,29 +245,44 @@ impl GpuFramebufferBlitter {
                 BLIT_SHADER_WGSL,
                 &[],
                 wgpu::PrimitiveTopology::TriangleStrip,
-                None,
+                blend,
             ),
             image: None,
         }
     }
 
-    pub fn present_rgba(&mut self, view: &wgpu::TextureView, image: &RgbaImage) {
+    fn upload(&mut self, image: &RgbaImage) {
         if image.bounds().is_empty() {
+            self.image = None;
             return;
         }
-        let pipeline = &self.pipeline;
         let (width, height) = (image.width, image.height);
-        let target = self
+        if self
             .image
-            .take_if(|old| old.texture.width() == width && old.texture.height() == height)
-            .unwrap_or_else(|| SampledImage::new(pipeline, width, height));
-        target.upload(&pipeline.queue, &image.pixels);
-        pipeline.submit(view, wgpu::Color::BLACK, |pass| {
+            .as_ref()
+            .is_none_or(|old| old.texture.width() != width || old.texture.height() != height)
+        {
+            self.image = Some(SampledImage::new(&self.pipeline, width, height));
+        }
+        self.image
+            .as_ref()
+            .unwrap()
+            .upload(&self.pipeline.queue, &image.pixels);
+    }
+
+    fn draw(&self, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) {
+        let Some(target) = &self.image else { return };
+        let pipeline = &self.pipeline;
+        pipeline.submit(view, load, |pass| {
             pass.set_pipeline(&pipeline.render);
             pass.set_bind_group(0, &target.group, &[]);
             pass.draw(0..4, 0..1);
         });
-        self.image = Some(target);
+    }
+
+    pub fn present_rgba(&mut self, view: &wgpu::TextureView, image: &RgbaImage) {
+        self.upload(image);
+        self.draw(view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
     }
 }
 
@@ -433,6 +457,7 @@ impl GpuSpritePipeline {
 pub struct WgpuRenderer {
     sprites: GpuSpritePipeline,
     blitter: GpuFramebufferBlitter,
+    overlay: GpuFramebufferBlitter,
 }
 
 impl WgpuRenderer {
@@ -443,7 +468,13 @@ impl WgpuRenderer {
     ) -> Self {
         Self {
             sprites: GpuSpritePipeline::new(device.clone(), queue.clone(), surface_format),
-            blitter: GpuFramebufferBlitter::new(device, queue, surface_format),
+            blitter: GpuFramebufferBlitter::new(device.clone(), queue.clone(), surface_format),
+            overlay: GpuFramebufferBlitter::with_blend(
+                device,
+                queue,
+                surface_format,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ),
         }
     }
 
@@ -456,6 +487,17 @@ impl WgpuRenderer {
         self.blitter.present_rgba(view, image);
     }
 
+    /// Blend straight-alpha UI pixels over a previously submitted world pass.
+    pub fn present_rgba_overlay(&mut self, view: &wgpu::TextureView, image: &RgbaImage) {
+        self.overlay.upload(image);
+        self.redraw_rgba_overlay(view);
+    }
+
+    /// Reuse the last overlay without rasterizing or uploading it again.
+    pub fn redraw_rgba_overlay(&self, view: &wgpu::TextureView) {
+        self.overlay.draw(view, wgpu::LoadOp::Load);
+    }
+
     pub fn present_compiled_frame(
         &mut self,
         view: &wgpu::TextureView,
@@ -465,11 +507,13 @@ impl WgpuRenderer {
         let bundle = self.sprites.draw_compiled_frame(frame, atlas);
         atlas.take_dirty_pages();
         let [r, g, b, a] = frame.clear_color.map(f64::from);
-        self.sprites
-            .pipeline
-            .submit(view, wgpu::Color { r, g, b, a }, |pass| {
+        self.sprites.pipeline.submit(
+            view,
+            wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+            |pass| {
                 pass.execute_bundles([&bundle]);
-            });
+            },
+        );
     }
 }
 
