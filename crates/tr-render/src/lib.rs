@@ -5,6 +5,7 @@
 pub mod background;
 pub mod batch;
 pub mod lighting;
+pub mod software;
 
 pub use background::{
     Biome, DepthLayer, ParallaxLayer, SkyBody, SkyGradient, SkyState, TRANSITION_BAND_PX,

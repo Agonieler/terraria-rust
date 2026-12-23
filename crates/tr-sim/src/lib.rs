@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+pub mod bosses;
+pub mod catalog;
 pub mod combat;
 pub mod events;
 pub mod framing;
@@ -15,7 +17,11 @@ pub mod lighting;
 pub mod liquids;
 pub mod npc;
 pub mod physics;
+pub mod player;
 pub mod projectile;
 pub mod recipes;
+pub mod session;
+pub mod shimmer;
 pub mod tiles;
+pub mod wiring;
 pub mod worldgen;
