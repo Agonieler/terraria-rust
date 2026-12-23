@@ -1,0 +1,21 @@
+[package]
+name = "tr-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+tr-core.workspace = true
+tr-assets.workspace = true
+tr-format.workspace = true
+tr-protocol.workspace = true
+tr-sim.workspace = true
+tr-render.workspace = true
+tr-ui.workspace = true
+
+[lints]
+workspace = true

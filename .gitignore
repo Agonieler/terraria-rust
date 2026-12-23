@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Local extracted/prepared game assets & fixtures (NEVER commit copyrighted assets)
+/.local/
+**/.local/
+*.xnb
+*.xwb
+*.xsb
+*.xgs
+*.wld
+*.wld.bak
+*.plr
+*.plr.bak
+*.exe
+*.dll
+**/Content/
+
+# Decompiled or reference dumps
+/ref/
+/decompiled/
+*.cs
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.log

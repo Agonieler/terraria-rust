@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tr-core",
+    "crates/tr-assets",
+    "crates/tr-format",
+    "crates/tr-protocol",
+    "crates/tr-sim",
+    "crates/tr-render",
+    "crates/tr-ui",
+    "crates/tr-app",
+    "crates/tr-prepare",
+    "crates/tr-harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+tr-core = { path = "crates/tr-core" }
+tr-assets = { path = "crates/tr-assets" }
+tr-format = { path = "crates/tr-format" }
+tr-protocol = { path = "crates/tr-protocol" }
+tr-sim = { path = "crates/tr-sim" }
+tr-render = { path = "crates/tr-render" }
+tr-ui = { path = "crates/tr-ui" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

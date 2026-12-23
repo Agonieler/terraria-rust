@@ -1,0 +1,19 @@
+//! Deterministic, headless simulation. Inputs are explicit commands, initial
+//! state, catalog data, and random streams. The caller advances the tick.
+//! Keep wall clocks, OS I/O, graphics, and windowing outside this crate.
+//!
+//! These modules are ownership boundaries. No simulation runs yet.
+#![no_std]
+
+pub mod combat;
+pub mod events;
+pub mod framing;
+pub mod inventory;
+pub mod lighting;
+pub mod liquids;
+pub mod npc;
+pub mod physics;
+pub mod projectile;
+pub mod recipes;
+pub mod tiles;
+pub mod worldgen;
