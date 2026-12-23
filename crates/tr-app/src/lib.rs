@@ -1,8 +1,10 @@
 //! Shared desktop and Android shell for headless world previews.
 
 pub mod audio;
+pub mod game_driver;
 pub mod live_client;
 pub mod renderer;
+pub mod save_bridge;
 pub mod texture_cache;
 pub mod world_bridge;
 

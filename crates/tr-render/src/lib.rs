@@ -2,6 +2,7 @@
 //! will target Vulkan on Android. It accepts prepared resources and frame data
 //! from the app. No GPU backend or shader compiler is linked yet.
 
+pub mod atlas;
 pub mod background;
 pub mod batch;
 pub mod lighting;
