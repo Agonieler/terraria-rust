@@ -1,6 +1,8 @@
-//! Release 329 save codecs. The modules reserve space for lossless records and
-//! binary readers and writers. Preserve opaque fields and original ordering
-//! for unchanged files. The application owns conversion into simulation state.
+//! Release 329 save codecs. All filesystem access belongs to the caller.
 
+#[macro_use]
+mod binary;
 pub mod player;
 pub mod world;
+
+pub use binary::Metadata;

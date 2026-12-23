@@ -5,6 +5,8 @@
 //! These modules are ownership boundaries. No simulation runs yet.
 #![no_std]
 
+extern crate alloc;
+
 pub mod combat;
 pub mod events;
 pub mod framing;
