@@ -1,4 +1,4 @@
-//! Deterministic vanilla main-progression boss encounter state machines.
+//! Deterministic progression and optional boss encounter state machines.
 //!
 //! Every encounter is a small multi-part machine advanced one tick at a time.
 //! There is no random source: movement, attack cadence, phase transitions, and
@@ -6,6 +6,29 @@
 
 use alloc::vec::Vec;
 use tr_core::{ProjId, Vec2};
+
+pub use crate::combat::DifficultyMode;
+use crate::projectile::{ProjAiStyle, Projectile};
+use crate::tiles::TILE_SIZE_F32;
+
+/// Inputs sampled together at the start of a simulation tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BossStepContext {
+    pub target_pos: Vec2,
+    pub target_alive: bool,
+    pub is_day: bool,
+    pub in_home_biome: bool,
+    pub difficulty: DifficultyMode,
+}
+
+impl BossStepContext {
+    fn expert(self) -> bool {
+        matches!(
+            self.difficulty,
+            DifficultyMode::Expert | DifficultyMode::Master
+        )
+    }
+}
 
 /// Main-progression bosses from the King Slime through the Moon Lord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +148,20 @@ pub struct BossPart {
 }
 
 impl BossPart {
+    fn below_percent(&self, percent: i64) -> bool {
+        i64::from(self.life) * 100 < i64::from(self.max_life) * percent
+    }
+
+    fn take_hit(&mut self, amount: i32) -> i32 {
+        if amount <= 0 || !self.is_alive() || !self.vulnerable {
+            return 0;
+        }
+        let dealt = amount.saturating_sub(self.defense).clamp(1, self.life);
+        self.life -= dealt;
+        self.active = self.life != 0;
+        dealt
+    }
+
     /// Whether this part can currently be targeted.
     pub fn is_alive(&self) -> bool {
         self.active && self.life > 0
@@ -145,6 +182,8 @@ const PART_CORE: u16 = 0;
 const PART_WORM_HEAD: u16 = 1;
 const PART_WORM_BODY: u16 = 2;
 const PART_WORM_TAIL: u16 = 3;
+const PART_PROBE: u16 = 139;
+const PART_TRUE_EYE: u16 = 400;
 const EOW_BODY_SEGMENTS: usize = 6;
 const BRAIN_CREEPERS: usize = 20;
 const DESTROYER_BODY_SEGMENTS: usize = 8;
@@ -153,6 +192,7 @@ const CULTIST_CYCLE_TICKS: u32 = 60;
 
 const PROJ_STINGER: u16 = 55;
 const PROJ_SKULL: u16 = 585;
+const PROJ_DARK_SKULL: u16 = 270;
 const PROJ_WOF_LEECH: u16 = 472;
 const PROJ_EYE_LASER: u16 = 83;
 const PROJ_CURSED_FLAME: u16 = 96;
@@ -166,6 +206,72 @@ const PROJ_CULTIST_LIGHTNING: u16 = 468;
 const PROJ_PILLAR_LASER: u16 = 601;
 const PROJ_PHANTASMAL_EYE: u16 = 452;
 const PROJ_PHANTASMAL_DEATHRAY: u16 = 455;
+const PROJ_QUEEN_GEL: u16 = 926;
+const PROJ_REGAL_GEL: u16 = 922;
+const PROJ_CRYSTAL_SPIKE: u16 = 920;
+const PROJ_BOUNCY_BALL: u16 = 921;
+const PROJ_PRISMATIC_BOLT: u16 = 873;
+const PROJ_SUN_DANCE: u16 = 923;
+const PROJ_EVERLASTING_RAINBOW: u16 = 872;
+const PROJ_ETHEREAL_LANCE: u16 = 919;
+const PROJ_SHARKNADO: u16 = 384;
+const PROJ_CTHULHUNADO: u16 = 386;
+const PROJ_ICE_SPIKE: u16 = 961;
+const PROJ_SHADOW_HAND: u16 = 965;
+
+impl BossProjectileSpawn {
+    /// Construct a hostile projectile for the simulation pool. Homing shots
+    /// use the targets passed to `ProjectilePool::step_all`.
+    pub fn into_projectile(self) -> Projectile {
+        let mut shot = Projectile::new(
+            self.proj_id,
+            ProjAiStyle::Bullet,
+            usize::MAX,
+            self.origin,
+            self.velocity,
+            self.damage,
+        );
+        shot.friendly = false;
+        shot.hostile = true;
+        match self.proj_id.get() {
+            PROJ_DARK_SKULL | PROJ_PRISMATIC_BOLT => {
+                shot.ai_style = ProjAiStyle::MagicBolt;
+                shot.ai[0] = 1.0;
+                shot.tile_collide = false;
+            }
+            PROJ_QUEEN_GEL | PROJ_BOUNCY_BALL => {
+                shot.ai_style = ProjAiStyle::Thrown;
+                shot.max_bounces = 3;
+            }
+            PROJ_ICE_SPIKE
+            | PROJ_SHADOW_HAND
+            | PROJ_ETHEREAL_LANCE
+            | PROJ_EVERLASTING_RAINBOW
+            | PROJ_REGAL_GEL
+            | PROJ_SHARKNADO
+            | PROJ_CTHULHUNADO => {
+                shot.tile_collide = false;
+            }
+            _ => {}
+        }
+        shot
+    }
+
+    /// A sweeping ray is sampled anew each tick. Test a circular hurtbox
+    /// against the current segment instead of accumulating moving bullets.
+    pub fn beam_hits(&self, center: Vec2, radius: f32) -> bool {
+        let (length, half_width) = match self.proj_id.get() {
+            PROJ_PHANTASMAL_DEATHRAY => (2400.0, 18.0),
+            PROJ_SUN_DANCE => (1200.0, 15.0),
+            _ => return false,
+        };
+        let axis = aim_velocity(Vec2::ZERO, self.velocity, 1.0);
+        let offset = center - self.origin;
+        let closest = axis * offset.dot(axis).clamp(0.0, length);
+        let reach = half_width + radius;
+        (offset - closest).length_squared() <= reach * reach
+    }
+}
 
 /// A complete deterministic boss encounter.
 #[derive(Clone, Debug, PartialEq)]
@@ -594,7 +700,7 @@ impl BossEncounter {
             direction,
             enrage_condition_met: false,
         };
-        encounter.refresh(Some(true));
+        encounter.refresh(None);
         encounter
     }
 
@@ -625,13 +731,13 @@ impl BossEncounter {
         if self.phase.is_terminal() || amount <= 0 {
             return 0;
         }
-        let Some(part) = self.parts.get(part_index) else {
+        let Some(hit) = self.parts.get(part_index) else {
             return 0;
         };
-        if !part.active {
+        if !hit.active {
             return 0;
         }
-        if !part.vulnerable {
+        if !hit.vulnerable {
             if self.kind == BossKind::CelestialPillars
                 && part_index == 0
                 && self.parts.len() > 1
@@ -641,21 +747,35 @@ impl BossEncounter {
             }
             return 0;
         }
-        let part_id = part.part_id;
-        let defense = part.defense;
-        let raw = amount - defense;
-        let dealt = if raw < 1 { 1 } else { raw };
-        let target = &mut self.parts[part_index];
-        let actual = if dealt >= target.life {
-            target.life
-        } else {
-            dealt
-        };
-        target.life -= actual;
-        let died = target.life <= 0;
-        if died {
-            target.life = 0;
-            target.active = false;
+        let part_id = hit.part_id;
+        let first_hit = hit.life == hit.max_life;
+        let position = hit.position;
+        let actual = self.parts[part_index].take_hit(amount);
+        let died = !self.parts[part_index].active;
+        // Append independent minions so existing hit indices remain stable.
+        if self.kind == BossKind::TheDestroyer && part_id == PART_WORM_BODY && first_hit {
+            self.parts.push(part(
+                PART_PROBE,
+                "Probe",
+                position,
+                (30.0, 30.0),
+                200,
+                20,
+                50,
+            ));
+        }
+        if self.kind == BossKind::MoonLord && (1..=3).contains(&part_index) && died {
+            let mut eye = part(
+                PART_TRUE_EYE,
+                "True Eye of Cthulhu",
+                position,
+                (60.0, 60.0),
+                100,
+                0,
+                60,
+            );
+            eye.vulnerable = false;
+            self.parts.push(eye);
         }
         if died && self.kind == BossKind::CelestialPillars && part_index == 1 {
             self.sub_state = PILLAR_SHIELD_CHARGES as u8;
@@ -678,25 +798,38 @@ impl BossEncounter {
         is_day: bool,
         in_native_biome: bool,
     ) -> Vec<BossProjectileSpawn> {
+        self.step_with_context(BossStepContext {
+            target_pos,
+            target_alive,
+            is_day,
+            in_home_biome: in_native_biome,
+            difficulty: DifficultyMode::Classic,
+        })
+    }
+
+    /// Advance one tick, including difficulty-specific attack patterns.
+    pub fn step_with_context(&mut self, ctx: BossStepContext) -> Vec<BossProjectileSpawn> {
         if self.phase.is_terminal() {
             return Vec::new();
         }
-        if !target_alive || (is_day && self.kind == BossKind::EyeOfCthulhu) {
+        let target_pos = ctx.target_pos;
+        if !ctx.target_alive || (ctx.is_day && self.kind == BossKind::EyeOfCthulhu) {
             self.phase = BossPhase::Despawned;
             for part in &mut self.parts {
                 part.active = false;
             }
             return Vec::new();
         }
+        self.refresh(Some(ctx));
         self.timer = self.timer.wrapping_add(1);
         let mut shots = Vec::new();
         match self.kind {
             BossKind::KingSlime => self.step_king_slime(target_pos),
-            BossKind::EyeOfCthulhu => self.step_eye_of_cthulhu(target_pos),
+            BossKind::EyeOfCthulhu => self.step_eye_of_cthulhu(ctx),
             BossKind::EaterOfWorlds => self.step_worm(target_pos, 3.2),
             BossKind::BrainOfCthulhu => self.step_brain(target_pos),
             BossKind::QueenBee => self.step_queen_bee(target_pos, &mut shots),
-            BossKind::Skeletron => self.step_skeletron(target_pos, &mut shots),
+            BossKind::Skeletron => self.step_skeletron(ctx, &mut shots),
             BossKind::WallOfFlesh => self.step_wall_of_flesh(target_pos, &mut shots),
             BossKind::TheTwins => self.step_twins(target_pos, &mut shots),
             BossKind::TheDestroyer => self.step_destroyer(target_pos, &mut shots),
@@ -707,12 +840,11 @@ impl BossEncounter {
             BossKind::CelestialPillars => self.step_pillars(target_pos, &mut shots),
             BossKind::MoonLord => self.step_moon_lord(target_pos, &mut shots),
         }
-        self.refresh(Some(in_native_biome));
         shots
     }
 
     /// Recompute derived defenses, vulnerabilities, phases, and defeat.
-    fn refresh(&mut self, in_native_biome: Option<bool>) {
+    fn refresh(&mut self, context: Option<BossStepContext>) {
         if self.phase.is_terminal() {
             return;
         }
@@ -726,16 +858,18 @@ impl BossEncounter {
             }
             return;
         }
-        if let Some(in_biome) = in_native_biome {
-            let biome_enrages = matches!(
-                self.kind,
-                BossKind::QueenBee | BossKind::WallOfFlesh | BossKind::Plantera
-            );
-            self.enrage_condition_met = biome_enrages && !in_biome;
+        if let Some(ctx) = context {
+            self.enrage_condition_met = match self.kind {
+                BossKind::QueenBee | BossKind::WallOfFlesh | BossKind::Plantera => {
+                    !ctx.in_home_biome
+                }
+                BossKind::Skeletron => ctx.is_day,
+                _ => false,
+            };
         }
         match self.kind {
             BossKind::KingSlime | BossKind::EyeOfCthulhu | BossKind::QueenBee => {
-                let low = self.parts[0].life * 2 <= self.parts[0].max_life;
+                let low = self.parts[0].life <= self.parts[0].max_life / 2;
                 self.phase = if self.enrage_condition_met {
                     BossPhase::Enraged
                 } else if low {
@@ -760,14 +894,17 @@ impl BossEncounter {
             BossKind::Skeletron => {
                 let hands_left = self.parts[1..].iter().any(|p| p.active);
                 self.parts[0].defense = if hands_left { 50 } else { 10 };
-                self.phase = if hands_left {
+                self.parts[0].damage = if self.enrage_condition_met { 9999 } else { 32 };
+                self.phase = if self.enrage_condition_met {
+                    BossPhase::Enraged
+                } else if hands_left {
                     BossPhase::Phase1
                 } else {
                     BossPhase::Phase2
                 };
             }
             BossKind::WallOfFlesh => {
-                let low = self.parts[0].life * 2 <= self.parts[0].max_life;
+                let low = self.parts[0].life <= self.parts[0].max_life / 2;
                 self.phase = if self.enrage_condition_met {
                     BossPhase::Enraged
                 } else if low {
@@ -778,9 +915,9 @@ impl BossEncounter {
             }
             BossKind::TheTwins => {
                 let hurt0 =
-                    self.parts[0].active && self.parts[0].life * 2 <= self.parts[0].max_life;
+                    self.parts[0].active && self.parts[0].life <= self.parts[0].max_life / 2;
                 let hurt1 =
-                    self.parts[1].active && self.parts[1].life * 2 <= self.parts[1].max_life;
+                    self.parts[1].active && self.parts[1].life <= self.parts[1].max_life / 2;
                 self.phase = if hurt0 || hurt1 {
                     BossPhase::Phase2
                 } else {
@@ -788,7 +925,7 @@ impl BossEncounter {
                 };
             }
             BossKind::TheDestroyer | BossKind::SkeletronPrime => {
-                let low = self.parts[0].life * 2 <= self.parts[0].max_life;
+                let low = self.parts[0].life <= self.parts[0].max_life / 2;
                 self.phase = if low {
                     BossPhase::Phase2
                 } else {
@@ -796,7 +933,7 @@ impl BossEncounter {
                 };
             }
             BossKind::Plantera => {
-                let low = self.parts[0].life * 2 <= self.parts[0].max_life;
+                let low = self.parts[0].life <= self.parts[0].max_life / 2;
                 self.phase = if self.enrage_condition_met || low {
                     BossPhase::Enraged
                 } else {
@@ -814,7 +951,7 @@ impl BossEncounter {
                 };
             }
             BossKind::LunaticCultist => {
-                let low = self.parts[0].life * 2 <= self.parts[0].max_life;
+                let low = self.parts[0].life <= self.parts[0].max_life / 2;
                 self.phase = if low {
                     BossPhase::Phase2
                 } else {
@@ -837,7 +974,7 @@ impl BossEncounter {
                 }
             }
             BossKind::MoonLord => {
-                let eyes_dead = self.parts[1..].iter().all(|p| !p.active);
+                let eyes_dead = self.parts[1..=3].iter().all(|p| !p.active);
                 self.parts[0].vulnerable = eyes_dead;
                 self.phase = if eyes_dead {
                     BossPhase::Phase2
@@ -913,6 +1050,9 @@ impl BossEncounter {
     fn step_worm(&mut self, target: Vec2, speed: f32) {
         let mut previous: Option<Vec2> = None;
         for part in &mut self.parts {
+            if part.part_id == PART_PROBE {
+                break;
+            }
             if !part.active {
                 previous = None;
                 continue;
@@ -943,8 +1083,22 @@ impl BossEncounter {
         approach(&mut self.parts[0], target + Vec2::new(0.0, -80.0), speed);
     }
 
-    fn step_eye_of_cthulhu(&mut self, target: Vec2) {
-        let phase2 = self.parts[0].life * 2 <= self.parts[0].max_life;
+    fn step_eye_of_cthulhu(&mut self, ctx: BossStepContext) {
+        let target = ctx.target_pos;
+        if ctx.expert() && self.parts[0].below_percent(35) {
+            // Lock the heading at launch so each charge can overshoot.
+            let tick = self.sub_state;
+            self.sub_state = (tick + 1) % 90;
+            let eye = &mut self.parts[0];
+            if tick < 60 {
+                dash(eye, target, tick % 12 == 0, 18.0);
+            } else {
+                approach(eye, target + Vec2::new(0.0, -180.0), 6.0);
+            }
+            return;
+        }
+        self.sub_state = 0;
+        let phase2 = self.parts[0].life <= self.parts[0].max_life / 2;
         let dashing = self.timer % 180 >= 120;
         let part = &mut self.parts[0];
         if dashing {
@@ -974,28 +1128,16 @@ impl BossEncounter {
     }
 
     fn step_queen_bee(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
-        let enraged = self.phase == BossPhase::Enraged;
-        let phase2 = self.phase == BossPhase::Phase2;
+        let rate = if self.enrage_condition_met { 2 } else { 1 };
+        let phase2 = self.parts[0].life <= self.parts[0].max_life / 2;
         if self.timer % 90 == 0 {
             self.direction = if self.direction >= 0 { -1 } else { 1 };
         }
         let side = f32::from(self.direction) * 120.0;
         let hover = target + Vec2::new(side, -140.0);
-        let speed = if enraged {
-            6.0
-        } else if phase2 {
-            4.5
-        } else {
-            3.5
-        };
-        approach(&mut self.parts[0], hover, speed);
-        let period = if enraged {
-            20
-        } else if phase2 {
-            28
-        } else {
-            40
-        };
+        let speed = if phase2 { 4.5 } else { 3.5 };
+        approach(&mut self.parts[0], hover, speed * rate as f32);
+        let period = if phase2 { 28 } else { 40 } / rate;
         if self.timer % period == 0 {
             let origin = self.parts[0].position;
             let damage = self.parts[0].damage;
@@ -1006,7 +1148,7 @@ impl BossEncounter {
                 damage,
                 proj_id: projectile(PROJ_STINGER),
             });
-            if phase2 || enraged {
+            if phase2 {
                 let perp = Vec2::new(-base.y, base.x) * 0.25;
                 shots.push(BossProjectileSpawn {
                     origin,
@@ -1024,7 +1166,12 @@ impl BossEncounter {
         }
     }
 
-    fn step_skeletron(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
+    fn step_skeletron(&mut self, ctx: BossStepContext, shots: &mut Vec<BossProjectileSpawn>) {
+        let target = ctx.target_pos;
+        if ctx.is_day {
+            approach(&mut self.parts[0], target, 32.0);
+            return;
+        }
         let phase2 = !self.parts[1].active && !self.parts[2].active;
         let speed = if phase2 { 4.5 } else { 3.0 };
         approach(&mut self.parts[0], target + Vec2::new(0.0, -120.0), speed);
@@ -1034,11 +1181,23 @@ impl BossEncounter {
         if self.parts[2].active {
             approach(&mut self.parts[2], target + Vec2::new(140.0, -20.0), 4.0);
         }
-        let period = if phase2 { 35 } else { 60 };
+        let (period, speed, id) = if ctx.expert() {
+            if self.parts[1].active && self.parts[2].active {
+                return;
+            }
+            (if phase2 { 15 } else { 30 }, 7.0, PROJ_DARK_SKULL)
+        } else {
+            (if phase2 { 35 } else { 60 }, 5.0, PROJ_SKULL)
+        };
         if self.timer % period == 0 {
-            let origin = self.parts[0].position;
-            let damage = self.parts[0].damage;
-            shots.push(fire(origin, target, 5.0, damage, projectile(PROJ_SKULL)));
+            let head = &self.parts[0];
+            shots.push(fire(
+                head.position,
+                target,
+                speed,
+                head.damage,
+                projectile(id),
+            ));
         }
     }
 
@@ -1076,7 +1235,7 @@ impl BossEncounter {
 
     fn step_twins(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
         if self.parts[0].active {
-            let phase2 = self.parts[0].life * 2 <= self.parts[0].max_life;
+            let phase2 = self.parts[0].life <= self.parts[0].max_life / 2;
             let hover = target + Vec2::new(-140.0, -160.0);
             approach(&mut self.parts[0], hover, if phase2 { 4.5 } else { 3.0 });
             let period = if phase2 { 30 } else { 50 };
@@ -1103,7 +1262,7 @@ impl BossEncounter {
             }
         }
         if self.parts[1].active {
-            let phase2 = self.parts[1].life * 2 <= self.parts[1].max_life;
+            let phase2 = self.parts[1].life <= self.parts[1].max_life / 2;
             if phase2 {
                 let cycle = self.timer % 120;
                 if cycle >= 60 {
@@ -1145,12 +1304,35 @@ impl BossEncounter {
     }
 
     fn step_destroyer(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
-        let speed = if self.parts[0].life * 2 <= self.parts[0].max_life {
+        let speed = if self.parts[0].life <= self.parts[0].max_life / 2 {
             5.0
         } else {
             4.0
         };
         self.step_worm(target, speed);
+        for (i, probe) in self.parts[DESTROYER_BODY_SEGMENTS + 2..]
+            .iter_mut()
+            .enumerate()
+        {
+            if !probe.active {
+                continue;
+            }
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            approach(
+                probe,
+                target + Vec2::new(side * 120.0, -80.0 - 32.0 * (i / 2) as f32),
+                5.0,
+            );
+            if self.timer % 60 == 0 {
+                shots.push(fire(
+                    probe.position,
+                    target,
+                    7.0,
+                    probe.damage,
+                    projectile(PROJ_EYE_LASER),
+                ));
+            }
+        }
         if self.timer % 90 == 0 {
             let body_count = self
                 .parts
@@ -1176,7 +1358,7 @@ impl BossEncounter {
     }
 
     fn step_skeletron_prime(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
-        let phase2 = self.parts[0].life * 2 <= self.parts[0].max_life;
+        let phase2 = self.parts[0].life <= self.parts[0].max_life / 2;
         let head_speed = if phase2 { 4.5 } else { 3.2 };
         approach(
             &mut self.parts[0],
@@ -1213,17 +1395,22 @@ impl BossEncounter {
     }
 
     fn step_plantera(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
-        let enraged = self.phase == BossPhase::Enraged;
-        let speed = if enraged { 5.0 } else { 3.2 };
-        approach(&mut self.parts[0], target + Vec2::new(0.0, -100.0), speed);
+        let rate = if self.enrage_condition_met { 2 } else { 1 };
+        let low = self.parts[0].life <= self.parts[0].max_life / 2;
+        let speed = if low { 5.0 } else { 3.2 };
+        approach(
+            &mut self.parts[0],
+            target + Vec2::new(0.0, -100.0),
+            speed * rate as f32,
+        );
         if self.parts[1].active {
             approach(
                 &mut self.parts[1],
                 target + Vec2::new(130.0, 40.0),
-                if enraged { 6.0 } else { 4.0 },
+                if low { 6.0 } else { 4.0 } * rate as f32,
             );
         }
-        let period = if enraged { 30 } else { 50 };
+        let period = if low { 30 } else { 50 } / rate;
         if self.timer % period == 0 {
             let origin = self.parts[0].position;
             let damage = self.parts[0].damage;
@@ -1234,7 +1421,7 @@ impl BossEncounter {
                 damage,
                 proj_id: projectile(PROJ_PLANTERA_SEED),
             });
-            if enraged {
+            if low {
                 let perp = Vec2::new(-base.y, base.x) * 0.25;
                 shots.push(BossProjectileSpawn {
                     origin,
@@ -1294,7 +1481,7 @@ impl BossEncounter {
     }
 
     fn step_cultist(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
-        let phase2 = self.parts[0].life * 2 <= self.parts[0].max_life;
+        let phase2 = self.parts[0].life <= self.parts[0].max_life / 2;
         let cycle_len = if phase2 {
             CULTIST_CYCLE_TICKS / 2
         } else {
@@ -1387,38 +1574,690 @@ impl BossEncounter {
             (2, Vec2::new(-180.0, 60.0)),
             (3, Vec2::new(180.0, 60.0)),
         ];
-        let mut any_eye = false;
         for (index, offset) in eyes {
             if self.parts[index].active {
-                any_eye = true;
                 let anchor = self.parts[0].position;
                 approach(&mut self.parts[index], anchor + offset, 4.0);
             }
         }
-        if any_eye && self.timer % 60 == 0 {
-            for part in &self.parts[1..] {
-                if part.active {
-                    shots.push(fire(
-                        part.position,
-                        target,
-                        5.0,
-                        part.damage,
-                        projectile(PROJ_PHANTASMAL_EYE),
-                    ));
-                }
-            }
-        } else if !any_eye && self.parts[0].active && self.timer % 45 == 0 {
-            let origin = self.parts[0].position;
-            let damage = self.parts[0].damage;
+        let forehead = &self.parts[1];
+        let tick = self.timer % 360;
+        if forehead.active && (120..=210).contains(&tick) {
+            let aim = aim_velocity(forehead.position, target, 1.0);
+            let sweep = (tick as f32 - 165.0) / 45.0;
+            let direction = aim + Vec2::new(-aim.y, aim.x) * sweep;
             shots.push(fire(
-                origin,
-                target,
+                forehead.position,
+                forehead.position + direction,
                 9.0,
-                damage,
+                forehead.damage * 2,
                 projectile(PROJ_PHANTASMAL_DEATHRAY),
             ));
         }
+        for (i, eye) in self.parts[4..].iter_mut().enumerate() {
+            let side = (i as f32 - 1.0) * 180.0 * self.direction as f32;
+            approach(eye, target + Vec2::new(side, -200.0), 6.0);
+        }
+        if self.timer % 180 == 0 {
+            self.direction = -self.direction;
+        }
+        for eye in &self.parts[1..] {
+            let period = if eye.part_id == PART_TRUE_EYE { 45 } else { 60 };
+            if eye.active && self.timer % period == 0 {
+                shots.push(fire(
+                    eye.position,
+                    target,
+                    5.0,
+                    eye.damage,
+                    projectile(PROJ_PHANTASMAL_EYE),
+                ));
+            }
+        }
     }
+}
+
+/// Optional encounters have their own registry to keep progression matches exhaustive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExtraBossKind {
+    QueenSlime,
+    EmpressOfLight,
+    DukeFishron,
+    Deerclops,
+}
+
+impl ExtraBossKind {
+    pub const ALL: [Self; 4] = [
+        Self::QueenSlime,
+        Self::EmpressOfLight,
+        Self::DukeFishron,
+        Self::Deerclops,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::QueenSlime => "Queen Slime",
+            Self::EmpressOfLight => "Empress of Light",
+            Self::DukeFishron => "Duke Fishron",
+            Self::Deerclops => "Deerclops",
+        }
+    }
+}
+
+/// Enrage is independent of the health phase, including during Fishron's fog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraBossPhase {
+    Phase1,
+    Phase2,
+    Phase3,
+    Defeated,
+    Despawned,
+}
+
+impl ExtraBossPhase {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Defeated | Self::Despawned)
+    }
+}
+
+const CRYSTAL_SLIME: u16 = 658;
+const BOUNCY_SLIME: u16 = 659;
+const HEAVENLY_SLIME: u16 = 660;
+const DETONATING_BUBBLE: u16 = 371;
+
+/// Part zero is the boss. Later slots hold independently targetable minions.
+/// Grounded attacks use the spawn height as the floor in this world-free model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraBossEncounter {
+    pub kind: ExtraBossKind,
+    pub phase: ExtraBossPhase,
+    pub parts: Vec<BossPart>,
+    pub timer: u32,
+    pub enrage_condition_met: bool,
+    pub invisible: bool,
+    /// Cleared permanently on the first point of nighttime Empress damage.
+    pub daytime_only_fight: bool,
+    phase_tick: u32,
+    ground_y: f32,
+    direction: f32,
+    last_context: BossStepContext,
+}
+
+impl ExtraBossEncounter {
+    pub fn spawn(kind: ExtraBossKind, anchor: Vec2, expert_scale: f32) -> Self {
+        let (size, life, defense, damage) = match kind {
+            ExtraBossKind::QueenSlime => ((114.0, 100.0), 18000, 26, 60),
+            ExtraBossKind::EmpressOfLight => ((100.0, 100.0), 70000, 50, 80),
+            ExtraBossKind::DukeFishron => ((150.0, 100.0), 60000, 50, 100),
+            ExtraBossKind::Deerclops => ((60.0, 154.0), 7000, 10, 20),
+        };
+        let scale = if expert_scale.is_finite() && expert_scale > 0.0 {
+            expert_scale
+        } else {
+            1.0
+        };
+        let body = part(
+            PART_CORE,
+            kind.name(),
+            anchor,
+            size,
+            scale_life(life, scale),
+            defense,
+            damage,
+        );
+        Self {
+            kind,
+            phase: ExtraBossPhase::Phase1,
+            parts: alloc::vec![body],
+            timer: 0,
+            enrage_condition_met: false,
+            invisible: false,
+            daytime_only_fight: kind == ExtraBossKind::EmpressOfLight,
+            phase_tick: 0,
+            ground_y: anchor.y,
+            direction: 1.0,
+            last_context: BossStepContext {
+                target_pos: anchor,
+                target_alive: true,
+                is_day: false,
+                in_home_biome: true,
+                difficulty: DifficultyMode::Classic,
+            },
+        }
+    }
+
+    pub fn winged(&self) -> bool {
+        self.kind == ExtraBossKind::QueenSlime && self.phase == ExtraBossPhase::Phase2
+    }
+
+    pub fn dark_fog(&self) -> bool {
+        self.kind == ExtraBossKind::DukeFishron && self.phase == ExtraBossPhase::Phase3
+    }
+
+    pub fn drops_terraprisma(&self) -> bool {
+        self.kind == ExtraBossKind::EmpressOfLight
+            && self.phase == ExtraBossPhase::Defeated
+            && self.daytime_only_fight
+    }
+
+    /// Use the most recently sampled tick (night before the first tick).
+    pub fn damage_part(&mut self, index: usize, amount: i32) -> i32 {
+        if self.phase.is_terminal() || index >= self.parts.len() || amount <= 0 {
+            return 0;
+        }
+        let dealt = self.parts[index].take_hit(amount);
+        if index == 0 && dealt > 0 {
+            if self.kind == ExtraBossKind::EmpressOfLight && !self.last_context.is_day {
+                self.daytime_only_fight = false;
+            }
+            if !self.parts[0].active {
+                self.finish(ExtraBossPhase::Defeated);
+            } else if self.kind != ExtraBossKind::Deerclops {
+                self.update_context(self.last_context);
+            }
+        }
+        dealt
+    }
+
+    /// Supply hit-time conditions explicitly, including hits before the first tick.
+    pub fn damage_part_with_context(
+        &mut self,
+        index: usize,
+        amount: i32,
+        ctx: BossStepContext,
+    ) -> i32 {
+        if !self.phase.is_terminal() && index < self.parts.len() && amount > 0 {
+            self.update_context(ctx);
+        }
+        self.damage_part(index, amount)
+    }
+
+    fn finish(&mut self, phase: ExtraBossPhase) {
+        self.phase = phase;
+        self.invisible = false;
+        for p in &mut self.parts {
+            p.active = false;
+        }
+    }
+
+    fn update_context(&mut self, ctx: BossStepContext) {
+        self.last_context = ctx;
+        let body = &mut self.parts[0];
+        let phase =
+            if self.kind == ExtraBossKind::DukeFishron && ctx.expert() && body.below_percent(15) {
+                ExtraBossPhase::Phase3
+            } else if self.kind != ExtraBossKind::Deerclops && body.below_percent(50) {
+                ExtraBossPhase::Phase2
+            } else {
+                ExtraBossPhase::Phase1
+            };
+        if self.phase != phase {
+            self.phase = phase;
+            self.phase_tick = 0;
+            self.invisible = false;
+            body.velocity = Vec2::ZERO;
+        }
+        match self.kind {
+            ExtraBossKind::EmpressOfLight => {
+                self.enrage_condition_met = ctx.is_day;
+                body.damage = if ctx.is_day { 9999 } else { 80 };
+            }
+            ExtraBossKind::DukeFishron => {
+                self.enrage_condition_met = !ctx.in_home_biome;
+                let factor = if ctx.in_home_biome { 1 } else { 2 };
+                body.damage = if phase == ExtraBossPhase::Phase1 {
+                    100
+                } else {
+                    150
+                } * factor;
+                body.defense = if phase == ExtraBossPhase::Phase1 {
+                    50
+                } else {
+                    40
+                } * factor;
+            }
+            ExtraBossKind::Deerclops => {
+                const RANGE: f32 = 30.0 * TILE_SIZE_F32;
+                body.vulnerable = ctx.target_alive
+                    && (ctx.target_pos - body.position).length_squared() <= RANGE * RANGE;
+            }
+            ExtraBossKind::QueenSlime => {}
+        }
+    }
+
+    pub fn step_with_context(&mut self, ctx: BossStepContext) -> Vec<BossProjectileSpawn> {
+        let mut shots = Vec::new();
+        if self.phase.is_terminal() {
+            return shots;
+        }
+        self.update_context(ctx);
+        if !ctx.target_alive {
+            if self.kind == ExtraBossKind::Deerclops {
+                self.parts[0].velocity = Vec2::ZERO;
+            } else {
+                self.finish(ExtraBossPhase::Despawned);
+            }
+            return shots;
+        }
+        self.timer = self.timer.wrapping_add(1);
+        // Advance the attack clock twice at dawn without skipping an event
+        // or restarting the sequence when the lighting changes.
+        let rate = if self.kind == ExtraBossKind::EmpressOfLight && ctx.is_day {
+            2
+        } else {
+            1
+        };
+        for _ in 0..rate {
+            match self.kind {
+                ExtraBossKind::QueenSlime => self.step_queen_slime(ctx.target_pos, &mut shots),
+                ExtraBossKind::EmpressOfLight => self.step_empress(ctx.target_pos, &mut shots),
+                ExtraBossKind::DukeFishron => self.step_fishron(ctx.target_pos, &mut shots),
+                ExtraBossKind::Deerclops => self.step_deerclops(ctx.target_pos, &mut shots),
+            }
+            self.phase_tick = self.phase_tick.wrapping_add(1);
+        }
+        shots
+    }
+
+    fn step_queen_slime(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
+        let tick = self.phase_tick;
+        let winged = self.winged();
+        let queen = &mut self.parts[0];
+        if winged {
+            let side = if tick % 180 < 90 { -160.0 } else { 160.0 };
+            approach(queen, target + Vec2::new(side, -200.0), 8.0);
+            if tick % 40 == 0 {
+                let aim = aim_velocity(queen.position, target, 7.0);
+                for i in -2..=2 {
+                    let velocity = aim + Vec2::new(-aim.y, aim.x) * (i as f32 * 0.35);
+                    shots.push(BossProjectileSpawn {
+                        origin: queen.position,
+                        velocity,
+                        damage: queen.damage,
+                        proj_id: projectile(PROJ_QUEEN_GEL),
+                    });
+                }
+            }
+        } else {
+            let jump = tick % 60;
+            let slam = tick / 60 % 3 == 2;
+            if jump == 0 {
+                queen.velocity = Vec2::new(
+                    ((target.x - queen.position.x) / 40.0).clamp(-7.0, 7.0),
+                    if slam { -15.0 } else { -10.0 },
+                );
+            }
+            if slam && jump == 30 {
+                queen.velocity = Vec2::new(0.0, 24.0);
+            }
+            let landed = bounce(queen, self.ground_y);
+            if landed && slam {
+                for side in [-1.0, 1.0] {
+                    shots.push(BossProjectileSpawn {
+                        origin: queen.position,
+                        velocity: Vec2::new(side * 8.0, 0.0),
+                        damage: queen.damage,
+                        proj_id: projectile(PROJ_REGAL_GEL),
+                    });
+                }
+            }
+            if landed {
+                let (id, name) = match tick / 60 % 3 {
+                    0 => (CRYSTAL_SLIME, "Crystal Slime"),
+                    1 => (HEAVENLY_SLIME, "Heavenly Slime"),
+                    _ => (BOUNCY_SLIME, "Bouncy Slime"),
+                };
+                if !self.parts[1..].iter().any(|p| p.part_id == id && p.active) {
+                    let (size, life, defense, damage) = if id == HEAVENLY_SLIME {
+                        ((40.0, 30.0), 120, 30, 50)
+                    } else {
+                        ((24.0, 18.0), 150, 35, 40)
+                    };
+                    let slime = part(
+                        id,
+                        name,
+                        self.parts[0].position,
+                        size,
+                        life,
+                        defense,
+                        damage,
+                    );
+                    if let Some(slot) = self.parts.iter_mut().find(|p| p.part_id == id) {
+                        *slot = slime;
+                    } else {
+                        self.parts.push(slime);
+                    }
+                }
+            }
+        }
+        for slime in &mut self.parts[1..] {
+            if !slime.active {
+                continue;
+            }
+            if slime.part_id == HEAVENLY_SLIME {
+                approach(slime, target, 4.0);
+            } else {
+                if slime.position.y == self.ground_y && self.timer % 45 == 0 {
+                    slime.velocity = Vec2::new(
+                        ((target.x - slime.position.x) / 30.0).clamp(-5.0, 5.0),
+                        -7.0,
+                    );
+                }
+                bounce(slime, self.ground_y);
+                if self.timer % 75 == 0 {
+                    let id = if slime.part_id == CRYSTAL_SLIME {
+                        PROJ_CRYSTAL_SPIKE
+                    } else {
+                        PROJ_BOUNCY_BALL
+                    };
+                    shots.push(fire(
+                        slime.position,
+                        target,
+                        6.0,
+                        slime.damage,
+                        projectile(id),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn bounce(body: &mut BossPart, floor: f32) -> bool {
+    if body.position.y >= floor && body.velocity.y == 0.0 {
+        return false;
+    }
+    body.position = body.position + body.velocity;
+    body.velocity.y += 0.5;
+    if body.position.y < floor {
+        return false;
+    }
+    body.position.y = floor;
+    body.velocity = Vec2::ZERO;
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmpressAttack {
+    Bolts,
+    Dash,
+    SunDance,
+    Rainbow,
+    Lances,
+    LanceWalls,
+    SpiralBolts,
+}
+
+impl EmpressAttack {
+    fn at(phase: ExtraBossPhase, tick: u32) -> (Self, u32, usize) {
+        use EmpressAttack::*;
+        const FIRST: [EmpressAttack; 10] = [
+            Bolts, Dash, SunDance, Dash, Rainbow, Bolts, Dash, Lances, Dash, Rainbow,
+        ];
+        const SECOND: [EmpressAttack; 10] = [
+            LanceWalls,
+            Bolts,
+            Dash,
+            Rainbow,
+            SpiralBolts,
+            SunDance,
+            Lances,
+            Dash,
+            Bolts,
+            Dash,
+        ];
+        let sequence = if phase == ExtraBossPhase::Phase1 {
+            FIRST
+        } else {
+            SECOND
+        };
+        let slot = (tick / 90) as usize % sequence.len();
+        (sequence[slot], tick % 90, slot)
+    }
+}
+
+/// Directions in 120ths of a turn. Interpolate between 30-degree spokes
+/// and normalize to keep projectile speeds constant without libm.
+fn radial(step: u32) -> Vec2 {
+    const C: f32 = 0.866_025_4;
+    const SPOKES: [Vec2; 4] = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(C, 0.5),
+        Vec2::new(0.5, C),
+        Vec2::new(0.0, 1.0),
+    ];
+    let i = (step % 30 / 10) as usize;
+    let v = SPOKES[i] + (SPOKES[i + 1] - SPOKES[i]) * ((step % 10) as f32 * 0.1);
+    let v = aim_velocity(Vec2::ZERO, v, 1.0);
+    match step / 30 % 4 {
+        0 => v,
+        1 => Vec2::new(-v.y, v.x),
+        2 => v * -1.0,
+        _ => Vec2::new(v.y, -v.x),
+    }
+}
+
+impl ExtraBossEncounter {
+    fn step_empress(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
+        use EmpressAttack::*;
+        let (attack, tick, slot) = EmpressAttack::at(self.phase, self.phase_tick);
+        let body = &mut self.parts[0];
+        let side = if slot % 4 < 2 { -1.0 } else { 1.0 };
+        if attack == Dash {
+            if tick < 30 {
+                approach(body, target + Vec2::new(side * 320.0, 0.0), 18.0);
+            } else if tick < 60 {
+                dash(body, target, tick == 30, 24.0);
+            } else {
+                approach(body, target + Vec2::new(-side * 240.0, -240.0), 12.0);
+            }
+            return;
+        }
+        if attack != SunDance || tick < 15 {
+            approach(body, target + Vec2::new(side * 160.0, -260.0), 9.0);
+        } else {
+            body.velocity = Vec2::ZERO;
+        }
+        let mut emit = |origin, velocity, id| {
+            shots.push(BossProjectileSpawn {
+                origin,
+                velocity,
+                damage: body.damage,
+                proj_id: projectile(id),
+            });
+        };
+        match attack {
+            Bolts | SpiralBolts if tick < 60 && tick % 5 == 0 => {
+                let angle = if attack == SpiralBolts {
+                    tick * 3
+                } else {
+                    tick * 2
+                };
+                emit(body.position, radial(angle) * 8.0, PROJ_PRISMATIC_BOLT);
+            }
+            SunDance if (15..75).contains(&tick) => {
+                for i in 0..6 {
+                    emit(body.position, radial(tick + i * 20), PROJ_SUN_DANCE);
+                }
+            }
+            Rainbow if tick < 48 && tick % 4 == 0 => {
+                for i in 0..12 {
+                    emit(
+                        body.position,
+                        radial(i * 10 + tick / 4) * (3.0 + tick as f32 * 0.1),
+                        PROJ_EVERLASTING_RAINBOW,
+                    );
+                }
+            }
+            Lances if tick < 72 && tick % 6 == 0 => {
+                let axis = radial(tick * 5 / 3);
+                emit(target - axis * 360.0, axis * 14.0, PROJ_ETHEREAL_LANCE);
+            }
+            LanceWalls if tick % 20 == 0 => {
+                let axis = radial(tick * 3 / 4);
+                let spacing = Vec2::new(-axis.y, axis.x) * 64.0;
+                for lane in -4..=4 {
+                    emit(
+                        target - axis * 400.0 + spacing * lane as f32,
+                        axis * 14.0,
+                        PROJ_ETHEREAL_LANCE,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_fishron(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
+        let tick = self.phase_tick;
+        let speed = if self.enrage_condition_met { 2.0 } else { 1.0 };
+        let second = self.phase == ExtraBossPhase::Phase2;
+        let (count, period, dash_speed) = if second { (3, 32, 24.0) } else { (5, 44, 16.0) };
+        let block = count * period + 60;
+        // Expire the previous volley together, keeping hit indices stable.
+        if tick % (2 * block) == 0 {
+            self.parts.truncate(1);
+        }
+        let body = &mut self.parts[0];
+        if self.phase == ExtraBossPhase::Phase3 {
+            // Each group starts with a hidden teleport and a 20-tick pause.
+            // A charge occupies 20 ticks, including its recovery.
+            let group_tick = match tick % 180 {
+                t @ 0..40 => t,
+                t @ 40..100 => t - 40,
+                t => t - 100,
+            };
+            if group_tick == 0 {
+                self.direction = -self.direction;
+                body.position = target + Vec2::new(self.direction * 240.0, -120.0);
+            }
+            self.invisible = group_tick < 20 || group_tick % 20 >= 15;
+            if self.invisible {
+                body.velocity = Vec2::ZERO;
+            } else {
+                dash(body, target, group_tick % 20 == 0, 32.0 * speed);
+            }
+        } else {
+            let local = tick % block;
+            let bubbles = tick / block % 2 == 0;
+            if local < count * period {
+                let windup = period - 20;
+                let charge = local % period;
+                if charge < windup {
+                    let side = if local / period % 2 == 0 { -1.0 } else { 1.0 };
+                    approach(body, target + Vec2::new(side * 240.0, -120.0), 10.0 * speed);
+                } else {
+                    dash(body, target, charge == windup, dash_speed * speed);
+                }
+            } else {
+                let special = local - count * period;
+                let hover = if second && bubbles {
+                    radial(special * 2) * 200.0
+                } else {
+                    Vec2::new(0.0, -260.0)
+                };
+                approach(body, target + hover, 12.0 * speed);
+                if bubbles && special % 6 == 0 {
+                    let mut bubble = part(
+                        DETONATING_BUBBLE,
+                        "Detonating Bubble",
+                        body.position,
+                        (36.0, 36.0),
+                        1,
+                        0,
+                        body.damage,
+                    );
+                    bubble.velocity = radial(special * 2) * 4.0;
+                    self.parts.push(bubble);
+                } else if !bubbles && special == 0 {
+                    if second {
+                        shots.push(fire(
+                            body.position,
+                            target,
+                            8.0,
+                            body.damage,
+                            projectile(PROJ_CTHULHUNADO),
+                        ));
+                    } else {
+                        for side in [-1.0, 1.0] {
+                            shots.push(BossProjectileSpawn {
+                                origin: body.position,
+                                velocity: Vec2::new(side * 5.0, 3.0),
+                                damage: body.damage,
+                                proj_id: projectile(PROJ_SHARKNADO),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for bubble in &mut self.parts[1..] {
+            if !bubble.active {
+                continue;
+            }
+            if !bubble.vulnerable {
+                bubble.active = false;
+                continue;
+            }
+            bubble.velocity = bubble.velocity * 0.9 + aim_velocity(bubble.position, target, 0.7);
+            bubble.position = bubble.position + bubble.velocity;
+            if (target - bubble.position).length_squared() < 18.0 * 18.0 {
+                // Expose the expanded contact hitbox for one tick at detonation.
+                bubble.vulnerable = false;
+                bubble.width = 72.0;
+                bubble.height = 72.0;
+                bubble.velocity = Vec2::ZERO;
+            }
+        }
+    }
+
+    fn step_deerclops(&mut self, target: Vec2, shots: &mut Vec<BossProjectileSpawn>) {
+        let tick = self.phase_tick % 180;
+        let body = &mut self.parts[0];
+        if !(60..108).contains(&tick) {
+            let dx = target.x - body.position.x;
+            body.velocity = Vec2::new(dx.clamp(-2.0, 2.0), 0.0);
+            body.position.x += body.velocity.x;
+        } else {
+            body.velocity = Vec2::ZERO;
+            // The stomp locks the wave direction even if the player crosses over.
+            if tick == 60 {
+                self.direction = if target.x < body.position.x {
+                    -1.0
+                } else {
+                    1.0
+                };
+            }
+            if tick % 3 == 0 {
+                let spike = (tick - 60) / 3;
+                let x = self.direction * spike as f32 * 2.0 * TILE_SIZE_F32;
+                shots.push(BossProjectileSpawn {
+                    origin: body.position + Vec2::new(x, 0.0),
+                    velocity: Vec2::new(0.0, -5.0 - spike as f32 * 0.3),
+                    damage: body.damage * 2,
+                    proj_id: projectile(PROJ_ICE_SPIKE),
+                });
+            }
+        }
+        if tick == 135 {
+            for x in [-160.0, 0.0, 160.0] {
+                let origin = target + Vec2::new(x, -180.0);
+                shots.push(fire(
+                    origin,
+                    target,
+                    7.0,
+                    body.damage * 2,
+                    projectile(PROJ_SHADOW_HAND),
+                ));
+            }
+        }
+    }
+}
+
+fn dash(body: &mut BossPart, target: Vec2, launch: bool, speed: f32) {
+    if launch {
+        body.velocity = aim_velocity(body.position, target, speed);
+    }
+    body.position = body.position + body.velocity;
 }
 
 fn scale_life(base: i32, scale: f32) -> i32 {
@@ -1524,6 +2363,522 @@ fn follow(part: &mut BossPart, anchor: Vec2, speed: f32, spacing: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context() -> BossStepContext {
+        BossStepContext {
+            target_pos: Vec2::new(400.0, 100.0),
+            target_alive: true,
+            is_day: false,
+            in_home_biome: true,
+            difficulty: DifficultyMode::Classic,
+        }
+    }
+
+    fn extra(kind: ExtraBossKind) -> ExtraBossEncounter {
+        ExtraBossEncounter::spawn(kind, Vec2::new(100.0, 100.0), 1.0)
+    }
+
+    #[test]
+    fn classic_wrapper_replays_the_same_inputs_for_every_kind() {
+        let mut ctx = context();
+        for kind in BossKind::ALL {
+            let mut legacy = spawn(kind);
+            let mut explicit = legacy.clone();
+            for tick in 0..240 {
+                ctx.in_home_biome = !(60..120).contains(&tick);
+                ctx.is_day = tick >= 200;
+                assert_eq!(
+                    legacy.step(ctx.target_pos, true, ctx.is_day, ctx.in_home_biome),
+                    explicit.step_with_context(ctx)
+                );
+                assert_eq!(legacy, explicit);
+            }
+        }
+    }
+
+    #[test]
+    fn eye_flurry_starts_strictly_below_35_percent_and_locks_each_dash() {
+        for difficulty in [
+            DifficultyMode::Classic,
+            DifficultyMode::Journey,
+            DifficultyMode::Expert,
+            DifficultyMode::Master,
+        ] {
+            let mut ctx = BossStepContext {
+                difficulty,
+                ..context()
+            };
+            let mut eye = spawn(BossKind::EyeOfCthulhu);
+            eye.parts[0].life = 980;
+            eye.step_with_context(ctx);
+            assert!(eye.parts[0].velocity.length_squared() < 100.0);
+            eye.damage_part(0, 1);
+            let mut fast_ticks = 0;
+            let mut launches = 0;
+            let mut last = Vec2::ZERO;
+            for t in 0..90 {
+                ctx.target_pos =
+                    Vec2::new(if t % 24 < 12 { 600.0 } else { -600.0 }, t as f32 * 4.0);
+                eye.step_with_context(ctx);
+                let v = eye.parts[0].velocity;
+                if v.length_squared() > 16.0 * 16.0 {
+                    fast_ticks += 1;
+                    if v != last {
+                        assert_eq!(t % 12, 0);
+                        launches += 1;
+                    }
+                }
+                last = v;
+            }
+            assert_eq!(
+                (launches, fast_ticks),
+                if ctx.expert() { (5, 60) } else { (0, 0) }
+            );
+        }
+    }
+
+    #[test]
+    fn skeletron_dawn_chases_and_remains_enraged_when_hit() {
+        let mut boss = spawn(BossKind::Skeletron);
+        let ctx = BossStepContext {
+            is_day: true,
+            ..context()
+        };
+        boss.step_with_context(ctx);
+        assert_eq!(boss.phase, BossPhase::Enraged);
+        assert_eq!(boss.parts[0].damage, 9999);
+        assert!(boss.parts[0].velocity.length_squared() > 900.0);
+        boss.damage_part(1, i32::MAX);
+        assert_eq!(boss.phase, BossPhase::Enraged);
+        boss.step_with_context(context());
+        assert_eq!(boss.parts[0].damage, 32);
+        assert_eq!(boss.phase, BossPhase::Phase1);
+    }
+
+    #[test]
+    fn broken_hand_unlocks_homing_skulls_in_expert_and_master() {
+        use crate::{projectile::ProjectilePool, tiles::WorldTiles};
+        for difficulty in [DifficultyMode::Expert, DifficultyMode::Master] {
+            let ctx = BossStepContext {
+                difficulty,
+                ..context()
+            };
+            let mut boss = spawn(BossKind::Skeletron);
+            for _ in 0..60 {
+                assert!(boss.step_with_context(ctx).is_empty());
+            }
+            boss.damage_part(2, i32::MAX);
+            let skull = (0..30)
+                .flat_map(|_| boss.step_with_context(ctx))
+                .next()
+                .unwrap();
+            assert_eq!(skull.proj_id.get(), PROJ_DARK_SKULL);
+            let mut pool = ProjectilePool::new();
+            let slot = pool.spawn(skull.into_projectile()).unwrap();
+            let world = WorldTiles::new(64, 64);
+            pool.step_all(&world, &[skull.origin + Vec2::new(200.0, 0.0)]);
+            assert!(pool.get(slot).unwrap().velocity.x > 6.0);
+            pool.step_all(&world, &[skull.origin + Vec2::new(0.0, 200.0)]);
+            assert!(pool.get(slot).unwrap().velocity.y > 6.0);
+        }
+    }
+
+    #[test]
+    fn queen_bee_and_plantera_double_speed_and_fire_rate_in_both_health_phases() {
+        for (kind, high, low) in [(BossKind::QueenBee, 40, 28), (BossKind::Plantera, 50, 30)] {
+            for period in [high, low] {
+                let mut home = spawn(kind);
+                if period == low {
+                    home.parts[0].life /= 3;
+                }
+                let mut away = home.clone();
+                let ctx = BossStepContext {
+                    target_pos: Vec2::new(5000.0, 0.0),
+                    ..context()
+                };
+                let mut home_count = 0;
+                let mut away_count = 0;
+                for _ in 0..period {
+                    home_count += home.step_with_context(ctx).len();
+                    away_count += away
+                        .step_with_context(BossStepContext {
+                            in_home_biome: false,
+                            ..ctx
+                        })
+                        .len();
+                    assert!(away.enrage_condition_met);
+                    let normal = home.parts[0].velocity.length_squared();
+                    assert!((away.parts[0].velocity.length_squared() - 4.0 * normal).abs() < 0.001);
+                }
+                assert!(home_count > 0);
+                assert_eq!(away_count, 2 * home_count);
+                away.step_with_context(ctx);
+                assert!(!away.enrage_condition_met);
+            }
+        }
+    }
+
+    #[test]
+    fn destroyer_releases_one_targetable_probe_per_damaged_body() {
+        let mut boss = spawn(BossKind::TheDestroyer);
+        let first_probe = boss.parts.len();
+        let start = boss.parts[1].position;
+        boss.damage_part(0, 100);
+        boss.damage_part(1, 0);
+        assert_eq!(boss.parts.len(), first_probe);
+        boss.damage_part(1, 50);
+        boss.damage_part(1, 50);
+        boss.damage_part(2, i32::MAX);
+        assert_eq!(count_active(&boss, "Probe"), 2);
+        assert_eq!(boss.parts[first_probe].position, start);
+        boss.damage_part(first_probe, i32::MAX);
+        let shots: Vec<_> = (0..60)
+            .flat_map(|_| boss.step_with_context(context()))
+            .collect();
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].origin, boss.parts[first_probe + 1].position);
+        assert_eq!(shots[0].proj_id.get(), PROJ_EYE_LASER);
+        boss.damage_part(0, i32::MAX);
+        assert_eq!(boss.living_parts(), 0);
+    }
+
+    #[test]
+    fn moon_lord_sweeps_from_forehead_and_detached_eyes_do_not_shield_core() {
+        let mut boss = spawn(BossKind::MoonLord);
+        let ctx = context();
+        let hand = boss.parts[2].position;
+        boss.damage_part(2, i32::MAX);
+        assert_eq!(boss.parts[4].position, hand);
+        assert_eq!(boss.damage_part(4, 100), 0);
+        let mut hits = Vec::new();
+        let mut detached_shot = false;
+        for _ in 0..210 {
+            for shot in boss.step_with_context(ctx) {
+                if shot.proj_id.get() == PROJ_PHANTASMAL_DEATHRAY {
+                    assert_eq!(shot.origin, boss.parts[1].position);
+                    hits.push(shot.beam_hits(ctx.target_pos, 4.0));
+                }
+                detached_shot |= shot.origin == boss.parts[4].position;
+            }
+        }
+        assert!(detached_shot);
+        assert_eq!(hits.len(), 91);
+        assert!(!hits[0] && hits[45] && !hits[90]);
+        boss.damage_part(1, i32::MAX);
+        assert!(!boss.parts[0].vulnerable);
+        boss.damage_part(3, i32::MAX);
+        assert_eq!(count_active(&boss, "True Eye of Cthulhu"), 3);
+        assert!(boss.parts[0].vulnerable);
+        for _ in 0..360 {
+            assert!(
+                boss.step_with_context(ctx)
+                    .iter()
+                    .all(|s| s.proj_id.get() != PROJ_PHANTASMAL_DEATHRAY)
+            );
+        }
+        boss.damage_part(0, i32::MAX);
+        assert_eq!(boss.living_parts(), 0);
+    }
+
+    #[test]
+    fn queen_slime_lands_spawns_slimes_slams_then_flies_and_bounces_gel() {
+        use crate::{projectile::ProjectilePool, tiles::WorldTiles};
+        use tr_core::{IVec2, TileId};
+        let mut queen = extra(ExtraBossKind::QueenSlime);
+        let ctx = context();
+        queen.damage_part(0, 9026);
+        assert_eq!(queen.parts[0].life, 9000);
+        assert!(!queen.winged());
+        let mut slams = 0;
+        for t in 0..180 {
+            let shots = queen.step_with_context(ctx);
+            if t == 0 {
+                assert!(queen.parts[0].velocity.y < 0.0);
+            }
+            if shots.iter().any(|s| s.proj_id.get() == PROJ_REGAL_GEL) {
+                slams += 1;
+                assert_eq!(queen.parts[0].position.y, 100.0);
+            }
+        }
+        assert_eq!(slams, 1);
+        for name in ["Crystal Slime", "Heavenly Slime", "Bouncy Slime"] {
+            assert!(queen.parts.iter().any(|p| p.active && p.name == name));
+        }
+        queen.damage_part(0, 1);
+        assert!(queen.winged());
+        let volley = queen.step_with_context(ctx);
+        assert!(queen.parts[0].position.y < 100.0);
+        assert_eq!(volley.len(), 5);
+        assert!(
+            volley
+                .iter()
+                .all(|shot| shot.proj_id.get() == PROJ_QUEEN_GEL)
+        );
+        let mut gel = volley[2].into_projectile();
+        gel.position = Vec2::new(32.0, 32.0);
+        gel.velocity = Vec2::new(0.0, 6.0);
+        let mut pool = ProjectilePool::new();
+        let slot = pool.spawn(gel).unwrap();
+        let mut world = WorldTiles::new(10, 10);
+        world.set_tile(IVec2::new(2, 3), TileId::new(1).unwrap());
+        for _ in 0..2 {
+            pool.step_all(&world, &[]);
+        }
+        let bounced = pool.get(slot).unwrap();
+        assert_eq!(bounced.bounces, 1);
+        assert!(bounced.active && bounced.velocity.y < 0.0);
+    }
+
+    #[test]
+    fn empress_only_counts_actual_health_lost_for_terraprisma() {
+        let night = context();
+        let day = BossStepContext {
+            is_day: true,
+            ..night
+        };
+        let mut empress = extra(ExtraBossKind::EmpressOfLight);
+        assert!(!empress.drops_terraprisma());
+        empress.step_with_context(night);
+        assert_eq!(empress.damage_part(0, 0), 0);
+        assert_eq!(empress.damage_part(1, 100), 0);
+        empress.step_with_context(day);
+        assert_eq!(empress.parts[0].damage, 9999);
+        assert_eq!(empress.damage_part(0, 1050), 1000);
+        empress.step_with_context(night);
+        assert_eq!(empress.parts[0].damage, 80);
+        assert!(empress.daytime_only_fight);
+        let mut mixed = empress.clone();
+        assert_eq!(mixed.damage_part(0, 1), 1);
+        assert!(!mixed.daytime_only_fight);
+        for boss in [&mut mixed, &mut empress] {
+            boss.damage_part_with_context(0, i32::MAX, day);
+            assert_eq!(boss.phase, ExtraBossPhase::Defeated);
+            assert!(boss.step_with_context(night).is_empty());
+        }
+        assert!(empress.drops_terraprisma());
+        assert!(!mixed.drops_terraprisma());
+        let mut first_hit = extra(ExtraBossKind::EmpressOfLight);
+        first_hit.damage_part_with_context(0, i32::MAX, day);
+        assert!(first_hit.drops_terraprisma());
+    }
+
+    #[test]
+    fn empress_cycles_attacks_rotates_rays_and_accelerates_by_day() {
+        let mut night = extra(ExtraBossKind::EmpressOfLight);
+        let mut day = night.clone();
+        let mut attacks = Vec::new();
+        let mut rays = Vec::new();
+        for slot in 0..10 {
+            let mut id = None;
+            let mut dash = false;
+            for _ in 0..90 {
+                for s in night.step_with_context(context()) {
+                    assert!(s.damage < 9999);
+                    id.get_or_insert(s.proj_id.get());
+                    if slot == 2 && s.proj_id.get() == PROJ_SUN_DANCE {
+                        rays.push(s);
+                    }
+                }
+                dash |= night.parts[0].velocity.length_squared() > 22.0 * 22.0;
+            }
+            assert_eq!(dash, id.is_none());
+            attacks.push(id);
+            let mut day_id = None;
+            for _ in 0..45 {
+                for s in day.step_with_context(BossStepContext {
+                    is_day: true,
+                    ..context()
+                }) {
+                    assert!(s.damage >= 9999);
+                    day_id.get_or_insert(s.proj_id.get());
+                }
+            }
+            assert_eq!(day_id, id);
+            assert_eq!(day.parts[0].position, night.parts[0].position);
+        }
+        assert_eq!(
+            attacks,
+            [
+                Some(PROJ_PRISMATIC_BOLT),
+                None,
+                Some(PROJ_SUN_DANCE),
+                None,
+                Some(PROJ_EVERLASTING_RAINBOW),
+                Some(PROJ_PRISMATIC_BOLT),
+                None,
+                Some(PROJ_ETHEREAL_LANCE),
+                None,
+                Some(PROJ_EVERLASTING_RAINBOW),
+            ]
+        );
+        assert_eq!(rays.len(), 60 * 6);
+        assert_ne!(rays[0].velocity, rays[6].velocity);
+        night.damage_part(0, 36000);
+        let wall = night.step_with_context(context());
+        assert_eq!(wall.len(), 9);
+        assert!(wall.iter().all(|s| s.proj_id.get() == PROJ_ETHEREAL_LANCE));
+    }
+
+    #[test]
+    fn fishron_alternates_dash_groups_bubbles_and_tornadoes() {
+        let mut duke = extra(ExtraBossKind::DukeFishron);
+        let ctx = context();
+        duke.damage_part(0, 30050);
+        assert_eq!(duke.phase, ExtraBossPhase::Phase1);
+        for (count, block, speed, tornado) in [
+            (5, 280, 16.0, PROJ_SHARKNADO),
+            (3, 156, 24.0, PROJ_CTHULHUNADO),
+        ] {
+            for volley in 0..2 {
+                let mut launches = 0;
+                let mut dashing = false;
+                let mut storm = false;
+                for _ in 0..block {
+                    let shots = duke.step_with_context(ctx);
+                    storm |= shots.iter().any(|s| s.proj_id.get() == tornado);
+                    let fast =
+                        (sqrt_f32(duke.parts[0].velocity.length_squared()) - speed).abs() < 0.01;
+                    if fast && !dashing {
+                        launches += 1;
+                    }
+                    dashing = fast;
+                }
+                assert_eq!(launches, count);
+                assert_eq!(storm, volley == 1);
+                if volley == 0 {
+                    assert_eq!(
+                        duke.parts
+                            .iter()
+                            .filter(|p| p.part_id == DETONATING_BUBBLE)
+                            .count(),
+                        10
+                    );
+                    let bubble = duke
+                        .parts
+                        .iter()
+                        .position(|p| p.active && p.vulnerable && p.part_id == DETONATING_BUBBLE)
+                        .unwrap();
+                    assert_eq!(duke.damage_part(bubble, 1), 1);
+                }
+            }
+            duke.damage_part(0, 1);
+            assert_eq!(duke.phase, ExtraBossPhase::Phase2);
+        }
+    }
+
+    #[test]
+    fn fishron_expert_fog_teleports_before_one_two_three_dashes() {
+        for difficulty in [DifficultyMode::Expert, DifficultyMode::Master] {
+            let mut duke = extra(ExtraBossKind::DukeFishron);
+            let ctx = BossStepContext {
+                difficulty,
+                ..context()
+            };
+            duke.damage_part_with_context(0, 51050, ctx);
+            assert_eq!(duke.parts[0].life, 9000);
+            assert_eq!(duke.phase, ExtraBossPhase::Phase2);
+            duke.damage_part(0, 1);
+            assert!(duke.dark_fog());
+            let mut visible = false;
+            let mut launches = Vec::new();
+            for tick in 0..180 {
+                let old = duke.parts[0].position;
+                duke.step_with_context(ctx);
+                if [0, 40, 100].contains(&tick) {
+                    assert!(duke.invisible && old != duke.parts[0].position);
+                    assert_eq!(duke.parts[0].velocity, Vec2::ZERO);
+                }
+                if !duke.invisible && !visible {
+                    assert!(duke.parts[0].velocity.length_squared() > 900.0);
+                    launches.push(tick);
+                }
+                visible = !duke.invisible;
+            }
+            assert_eq!(launches, [20, 60, 80, 120, 140, 160]);
+            duke.step_with_context(context());
+            assert!(!duke.dark_fog() && !duke.invisible);
+            assert_eq!(duke.phase, ExtraBossPhase::Phase2);
+        }
+    }
+
+    #[test]
+    fn fishron_ocean_enrage_is_reversible() {
+        let mut duke = extra(ExtraBossKind::DukeFishron);
+        let mut outside = duke.clone();
+        duke.step_with_context(context());
+        outside.step_with_context(BossStepContext {
+            in_home_biome: false,
+            ..context()
+        });
+        assert!(outside.enrage_condition_met);
+        assert_eq!(outside.parts[0].damage, 2 * duke.parts[0].damage);
+        assert_eq!(outside.parts[0].defense, 2 * duke.parts[0].defense);
+        assert_eq!(outside.parts[0].velocity, duke.parts[0].velocity * 2.0);
+        outside.step_with_context(context());
+        assert!(!outside.enrage_condition_met);
+        assert_eq!(outside.parts[0].damage, duke.parts[0].damage);
+    }
+
+    #[test]
+    fn deerclops_shields_beyond_thirty_tiles_and_waits_for_respawn() {
+        let mut deer = extra(ExtraBossKind::Deerclops);
+        let mut ctx = context();
+        ctx.target_pos = deer.parts[0].position + Vec2::new(481.0, 0.0);
+        deer.step_with_context(ctx);
+        assert!(!deer.parts[0].vulnerable);
+        assert_eq!(deer.damage_part(0, 2000), 0);
+        ctx.target_pos = deer.parts[0].position + Vec2::new(288.0, 384.0);
+        deer.step_with_context(ctx);
+        assert_eq!(deer.damage_part(0, 100), 90);
+        let position = deer.parts[0].position;
+        for _ in 0..200 {
+            assert!(
+                deer.step_with_context(BossStepContext {
+                    target_alive: false,
+                    ..ctx
+                })
+                .is_empty()
+            );
+        }
+        assert!(deer.parts[0].active);
+        assert_eq!(deer.parts[0].position, position);
+        deer.step_with_context(ctx);
+        assert!(deer.parts[0].vulnerable);
+    }
+
+    #[test]
+    fn deerclops_stomp_locks_spike_direction_and_summons_airborne_hands() {
+        for sign in [-1.0, 1.0] {
+            let mut deer = extra(ExtraBossKind::Deerclops);
+            let mut ctx = context();
+            ctx.target_pos.x = 100.0 + sign * 300.0;
+            let mut spikes = Vec::new();
+            let mut hands = 0;
+            for tick in 0..180 {
+                if tick == 61 {
+                    ctx.target_pos.x = 100.0 - sign * 300.0;
+                }
+                for s in deer.step_with_context(ctx) {
+                    match s.proj_id.get() {
+                        PROJ_ICE_SPIKE => {
+                            assert_eq!(deer.parts[0].velocity, Vec2::ZERO);
+                            assert_eq!(s.origin.y, 100.0);
+                            assert!(s.velocity.y < 0.0);
+                            spikes.push(s.origin.x);
+                        }
+                        PROJ_SHADOW_HAND => {
+                            hands += 1;
+                            assert!(s.origin.y < ctx.target_pos.y && s.velocity.y > 0.0);
+                        }
+                        _ => panic!("unexpected attack"),
+                    }
+                }
+            }
+            assert_eq!(hands, 3);
+            assert_eq!(spikes.len(), 16);
+            assert!(spikes.windows(2).all(|w| (w[1] - w[0]) * sign > 0.0));
+        }
+    }
 
     fn spawn(kind: BossKind) -> BossEncounter {
         BossEncounter::spawn(kind, Vec2::new(100.0, 200.0), 1.0)

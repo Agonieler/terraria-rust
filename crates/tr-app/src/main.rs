@@ -19,11 +19,12 @@ use tr_render::{Camera2D, TILE_SIZE_PX, software::encode_png};
 use tr_sim::catalog::GameCatalog;
 use tr_sim::tiles::{WorldTiles, coating};
 
-const USAGE: &str = "tr-app play --content-dir <Content> [--world <wld>] [--catalog <trcat>] [--recipes <trrec>] [--width 1280] [--height 720] [--zoom 2.0] (requires --features gpu)
+const USAGE: &str = "tr-app play --content-dir <Content> [--menu] [--world <wld> | --connect <host:port>] [--player <plr>] [--catalog <trcat>] [--recipes <trrec>] [--width 1280] [--height 720] [--zoom 2.0] (requires --features gpu)
 tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]
 tr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]
 tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <trcat>] [--recipes <trrec>] [--ticks 30] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app ui-demo --content-dir <Content> --world <wld> --catalog <trcat> --recipes <trrec> --out <png> [--mobile] [--width 1280] [--height 720] [--zoom 2.0]
+tr-app menu-demo --content-dir <Content> --world <wld> --out <png> [--mode title|shop|chest] [--width 1280] [--height 720]
 tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -32,6 +33,14 @@ type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 enum Demo {
     Play { ticks: u32 },
     Ui { mobile: bool },
+    Menu(MenuMode),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuMode {
+    Title,
+    Shop,
+    Chest,
 }
 
 enum Source {
@@ -309,6 +318,7 @@ impl Options {
         let mut demo = match command.to_str() {
             Some("render-world" | "live-render") => None,
             Some("play-demo") => Some(Demo::Play { ticks: 30 }),
+            Some("menu-demo") => Some(Demo::Menu(MenuMode::Title)),
             Some("ui-demo") => Some(Demo::Ui { mobile: false }),
             _ => return Err(USAGE.into()),
         };
@@ -337,6 +347,14 @@ impl Options {
                 "--world" if !live => world = Some(PathBuf::from(value)),
                 "--catalog" if demo.is_some() => catalog = Some(value.into()),
                 "--recipes" if demo.is_some() => recipes = Some(value.into()),
+                "--mode" if matches!(demo, Some(Demo::Menu(_))) => {
+                    demo = Some(Demo::Menu(match value.to_str() {
+                        Some("title") => MenuMode::Title,
+                        Some("shop") => MenuMode::Shop,
+                        Some("chest") => MenuMode::Chest,
+                        _ => return Err("expected --mode title, shop or chest".into()),
+                    }));
+                }
                 "--ticks" if matches!(demo, Some(Demo::Play { .. })) => {
                     demo = Some(Demo::Play {
                         ticks: value.to_string_lossy().parse().map_err(invalid)?,
@@ -688,8 +706,7 @@ mod demo {
             let limit = session
                 .catalog()
                 .and_then(|c| c.item(id))
-                .ok_or("missing demo item")?
-                .max_stack;
+                .map_or(if count == 1 { 1 } else { 9999 }, |item| item.max_stack);
             Ok(Some(ItemStack::new(id, count.min(limit), limit)))
         };
         let supplies = items
@@ -736,6 +753,73 @@ mod demo {
         }
     }
 
+    // Add a nearby interaction to the in-memory preview only. The regular
+    // play UI performs the same reach checks, pricing and drawing as in play.
+    fn menu_target(session: &mut GameSession, mode: MenuMode) -> AppResult<Option<Vec2>> {
+        use tr_sim::session::ChestData;
+        let spawn = session.player.spawn;
+        match mode {
+            MenuMode::Title => Ok(None),
+            MenuMode::Shop => {
+                // The Merchant stocks the Mining Helmet at night.
+                session.events.day_time = false;
+                session.events.time = 4500.;
+                let mut merchant = Npc::new(
+                    vanilla_template(NpcId::new(17)?),
+                    session.player.body.position + Vec2::new(48., 0.),
+                );
+                merchant.direction = -1;
+                let center = merchant.center();
+                session.npcs.spawn(merchant).ok_or("NPC pool full")?;
+                Ok(Some(center))
+            }
+            MenuMode::Chest => {
+                let pos = IVec2::new(
+                    spawn.x + 3,
+                    (session.player.body.position.y / 16.) as i32 + 1,
+                );
+                let mut chest = ChestData::new(pos, "Expedition supplies");
+                for (slot, (id, count)) in chest.items.iter_mut().zip([
+                    (8, 99),
+                    (965, 125),
+                    (28, 12),
+                    (166, 15),
+                    (167, 5),
+                    (282, 16),
+                    (9, 240),
+                    (3, 140),
+                    (23, 32),
+                    (75, 4),
+                    (19, 8),
+                    (20, 14),
+                    (21, 20),
+                    (22, 12),
+                    (177, 10),
+                    (178, 4),
+                    (179, 8),
+                    (180, 5),
+                    (181, 11),
+                    (182, 3),
+                    (35, 1),
+                    (36, 1),
+                    (50, 1),
+                    (53, 1),
+                ]) {
+                    *slot = Some(ItemStack::new(
+                        ItemId::new(id)?,
+                        count,
+                        if count == 1 { 1 } else { 9999 },
+                    ));
+                }
+                session.chests.insert(0, chest);
+                Ok(Some(Vec2::new(
+                    (pos.x + 1) as f32 * 16.,
+                    (pos.y + 1) as f32 * 16.,
+                )))
+            }
+        }
+    }
+
     pub(super) fn run(
         opts: &Options,
         world: &Path,
@@ -760,19 +844,24 @@ mod demo {
         populate(&mut session)?;
         let ticks = match mode {
             Demo::Play { ticks } => ticks,
-            Demo::Ui { .. } => {
+            Demo::Menu(MenuMode::Title) => 30,
+            Demo::Ui { .. } | Demo::Menu(_) => {
                 stock_inventory(&mut session)?;
                 30
             }
         };
         advance(&mut session, ticks);
+        let target = match mode {
+            Demo::Menu(mode) => menu_target(&mut session, mode)?,
+            _ => None,
+        };
         header.time = session.events.time;
         header.daytime = session.events.day_time;
         header.blood_moon = session.events.blood_moon;
         header.eclipse = session.events.solar_eclipse;
         header.moon_phase = i32::from(session.events.moon_phase.index());
         let mut scene = EntityScene::from_session(&session);
-        if matches!(mode, Demo::Ui { .. }) {
+        if matches!(mode, Demo::Ui { .. } | Demo::Menu(_)) {
             // The expanded bag replaces the compact hotbar.
             scene.hud = None;
         }
@@ -786,23 +875,41 @@ mod demo {
         let mut image = render_world(&session.world, &header, camera, &mut cache)?;
         render_entity_scene(&mut image, &camera, &mut cache, &scene)?;
         let tick = session.tick;
-        if let Demo::Ui { mobile } = mode {
+        if !matches!(mode, Demo::Play { .. }) {
             use tr_app::{
                 game_driver::GameDriver,
                 play_ui::{PlayUi, touch_layout},
-                ui_renderer::render_full_ui,
             };
             let mut ui = PlayUi::new(&session);
             let mut driver = GameDriver::with_viewport(session, camera.viewport);
-            driver.ui.inventory.open = true;
-            driver.ui.map.set_mode(tr_ui::MapMode::Minimap);
+            driver.camera = camera;
             driver.touch.set_layout(touch_layout(camera.viewport));
-            ui.update(&mut driver, mobile, Vec2::ZERO);
-            render_full_ui(&mut image, &mut cache, &ui.scene(&driver))?;
-            println!(
-                "{} craftable recipes at spawn",
-                driver.ui.inventory.recipe_count
+            match mode {
+                Demo::Ui { .. } => {
+                    driver.ui.inventory.open = true;
+                    driver.ui.map.set_mode(tr_ui::MapMode::Minimap);
+                }
+                Demo::Menu(MenuMode::Title) => ui.show_title(&mut driver, &header.name),
+                Demo::Menu(_) => {
+                    let pos = camera.world_to_screen(target.ok_or("missing demo target")?);
+                    if !ui.interact_world(&mut driver, pos) {
+                        return Err("demo target is outside interaction range".into());
+                    }
+                }
+                Demo::Play { .. } => unreachable!(),
+            }
+            ui.update(
+                &mut driver,
+                matches!(mode, Demo::Ui { mobile: true }),
+                Vec2::ZERO,
             );
+            ui.render(&mut image, &mut cache, &driver)?;
+            if matches!(mode, Demo::Ui { .. }) {
+                println!(
+                    "{} craftable recipes at spawn",
+                    driver.ui.inventory.recipe_count
+                );
+            }
         }
         fs::write(&opts.out, encode_png(&image))?;
         println!(
@@ -974,12 +1081,20 @@ fn play_config(
     let mut config = tr_app::gpu_shell::PlayConfig::new(PathBuf::new());
     while let Some(flag) = args.next() {
         let key = flag.to_str().ok_or("invalid option")?;
+        if key == "--menu" {
+            config.start_in_menu = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {key}"))?;
         match key {
             "--content-dir" => config.content_dir = value.into(),
             "--world" => config.world_path = Some(value.into()),
+            "--player" => config.player_path = Some(value.into()),
+            "--connect" => {
+                config.connect_host = Some(value.into_string().map_err(|_| "invalid host")?)
+            }
             "--catalog" => config.catalog_path = Some(value.into()),
             "--recipes" => config.recipes_path = Some(value.into()),
             "--width" => {
@@ -1310,6 +1425,54 @@ mod tests {
         let args =
             format!("render-world --world demo.wld --content-dir Content --out demo.png {flags}");
         Options::parse(args.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn menu_modes_are_scoped_and_default_to_title() {
+        let parse_cmd = |cmd: &str| Options::parse(cmd.split_whitespace().map(OsString::from));
+        for (suffix, expected) in [
+            ("", MenuMode::Title),
+            (" --mode shop", MenuMode::Shop),
+            (" --mode chest", MenuMode::Chest),
+        ] {
+            let opts = parse_cmd(&format!(
+                "menu-demo --world w --content-dir c --out o{suffix}"
+            ))
+            .unwrap();
+            assert!(
+                matches!(opts.source, Source::Demo { mode: Demo::Menu(m), .. } if m == expected)
+            );
+        }
+        assert!(parse_cmd("menu-demo --world w --content-dir c --out o --mode invalid").is_err());
+        assert!(parse_cmd("play-demo --world w --content-dir c --out o --mode title").is_err());
+    }
+
+    #[cfg(all(feature = "gpu", not(target_os = "android")))]
+    #[test]
+    fn menu_and_connection_play_options() {
+        let config = play_config(
+            "--menu --content-dir c --player p.plr --connect localhost:7777"
+                .split_whitespace()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(config.start_in_menu);
+        assert_eq!(config.player_path, Some("p.plr".into()));
+        assert_eq!(config.connect_host.as_deref(), Some("localhost:7777"));
+        for flags in [
+            "--connect host",
+            "--world w --connect host:7777",
+            "--connect host:0",
+        ] {
+            assert!(
+                play_config(
+                    format!("--content-dir c {flags}")
+                        .split_whitespace()
+                        .map(OsString::from)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use tr_core::{DustId, IVec2, ItemId, ProjId, Rect, TileId, Vec2, WallId};
+use tr_core::{DustId, IVec2, ItemId, NpcId, PrefixId, ProjId, Rect, TileId, Vec2, WallId};
 
 use crate::bosses::{BossEncounter, BossKind, BossPhase, BossProjectileSpawn};
 use crate::catalog::{GameCatalog, ItemDef, ProjDef, TileDef, UseStyle};
@@ -19,6 +19,10 @@ use crate::fishing::{
     AnglerQuestState, BobberState, CatchOutcome, FishingConditions, FishingSession,
 };
 use crate::framing;
+use crate::hardmode::{
+    self, AltarSmashReport, ClentaminatorSolution, HardmodeConversionReport, HardmodeOreState,
+    HardmodeRng,
+};
 use crate::inventory::{ItemStack, PlayerInventory};
 use crate::item_behaviors::{
     BossSummon, ConsumableContext, ConsumableOutcome, PermanentUpgrades, PlayerEquipStats,
@@ -30,7 +34,7 @@ use crate::lighting::{
 };
 use crate::liquids::{LiquidSim, LiquidStepStats};
 use crate::loot::{
-    DOWNED_BRAIN_OF_CTHULHU, DOWNED_EATER_OF_WORLDS, DOWNED_EYE_OF_CTHULHU, DOWNED_GOLEM,
+    self, DOWNED_BRAIN_OF_CTHULHU, DOWNED_EATER_OF_WORLDS, DOWNED_EYE_OF_CTHULHU, DOWNED_GOLEM,
     DOWNED_KING_SLIME, DOWNED_MOON_LORD, DOWNED_PLANTERA, DOWNED_QUEEN_BEE, DOWNED_SKELETRON,
     DOWNED_WALL_OF_FLESH, DropContext, LootDatabase, LootRng, PlayerLuck,
 };
@@ -38,6 +42,9 @@ use crate::mounts_pets::{
     ActiveMount, FlightState, GrappleState, HookKind, MountId, MountKind, PetSlotState, WingSpec,
 };
 use crate::npc::{Npc, NpcAiStyle, NpcPool, TargetInfo, vanilla_template};
+use crate::npc_dialogue::{
+    self, NurseHealQuote, PrefixCategory, ProgressionTier, ReforgeRng, ShopWorldContext,
+};
 use crate::particles::{CombatTextKind, CombatTextPool, DustPool, GorePool, ParticleRng};
 use crate::physics::{
     DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, TileCollider, TileCollisionKind,
@@ -56,9 +63,12 @@ use crate::spawner::{
     scan_biomes, select_spawn_npc,
 };
 use crate::tiles::{LiquidKind, TILE_SIZE_F32, TileCell, WorldTiles};
-use crate::town::{DefaultHousingClassifier, HousingError, HousingReport, validate_housing};
+use crate::town::{
+    DefaultHousingClassifier, HousingError, HousingReport, ShopInventory, TownBiome,
+    calculate_happiness, validate_housing,
+};
 use crate::wiring::{WireColor, WireEvent, WiringEngine};
-use crate::worldgen::{GeneratedWorld, WorldRng};
+use crate::worldgen::{EvilKind, GeneratedWorld, WorldRng};
 
 /// Alias for the boss encounter identifier used by [`GameSession::spawn_boss`].
 pub type BossId = BossKind;
@@ -87,11 +97,14 @@ const ITEM_WORK_BENCH: u16 = 36;
 const ITEM_COPPER_SHORTSWORD: u16 = 3507;
 const ITEM_COPPER_AXE: u16 = 3508;
 const ITEM_COPPER_PICKAXE: u16 = 3509;
+const ITEM_PWNHAMMER: u16 = 367;
 
 const STARTER_LIFE: i32 = PermanentUpgrades::BASE_MAX_LIFE;
 const STARTER_MANA: i32 = PermanentUpgrades::BASE_MAX_MANA;
 const STARTER_TORCHES: u16 = 20;
 const WORLD_ITEM_SIZE: f32 = 12.0;
+const HARDMODE_SPREAD_INTERVAL: u64 = 60;
+const CLENTAMINATOR_RANGE: i32 = 60;
 
 /// One placed chest with its position, name, and item slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +253,14 @@ pub struct GameSession {
     pub light: LightGrid,
     /// World clock, weather, and event state.
     pub events: WorldEvents,
+    /// Ore selections and number of altars smashed in this world.
+    pub hardmode_ores: HardmodeOreState,
+    /// Dedicated world conversion, ore, and infection stream.
+    pub hardmode_rng: HardmodeRng,
+    /// Opt in to periodic infection after the Wall of Flesh is defeated.
+    pub hardmode_spread_enabled: bool,
+    /// Result of the first Hardmode transition witnessed by this session.
+    pub last_hardmode_report: Option<HardmodeConversionReport>,
     /// Registered crafting recipes.
     pub recipes: RecipeRegistry,
     /// Placed chests.
@@ -275,6 +296,8 @@ pub struct GameSession {
     /// World difficulty mode.
     pub difficulty: DifficultyMode,
     rng_seed: u64,
+    evil: EvilKind,
+    reforge_rng: ReforgeRng,
     combat_rng: WorldRng,
     spawn_elapsed: u16,
     extra_jumps_used: u8,
@@ -308,6 +331,7 @@ impl GameSession {
             generated.underworld_y,
             generated.seed,
         );
+        session.evil = generated.evil;
         session.fishing = FishingSession::new(
             FishingConditions::default(),
             generated.seed ^ 0x0046_4953_4849_4E47,
@@ -316,6 +340,7 @@ impl GameSession {
     }
 
     /// Build a session around an existing tile grid and landmark layers.
+    /// Without generation metadata the Hardmode evil defaults to Corruption.
     pub fn from_tiles(
         world: WorldTiles,
         spawn: IVec2,
@@ -366,6 +391,10 @@ impl GameSession {
             liquids: LiquidSim::new(),
             light: LightGrid::default(),
             events: WorldEvents::new(),
+            hardmode_ores: HardmodeOreState::new(),
+            hardmode_rng: HardmodeRng::new(seed ^ 0x4841_5244_4d4f_4445),
+            hardmode_spread_enabled: false,
+            last_hardmode_report: None,
             recipes: RecipeRegistry::starter_vanilla_recipes(),
             chests: Vec::new(),
             signs: Vec::new(),
@@ -384,6 +413,8 @@ impl GameSession {
             pets: PetSlotState::new(),
             difficulty: DifficultyMode::Classic,
             rng_seed: seed,
+            evil: EvilKind::Corruption,
+            reforge_rng: ReforgeRng::new(seed ^ 0x0052_4546_4f52_4745),
             combat_rng: WorldRng::new(seed ^ 0x434f_4d42_4154),
             spawn_elapsed: 0,
             extra_jumps_used: 0,
@@ -616,6 +647,226 @@ impl GameSession {
         }
     }
 
+    /// Total carried coins, including stacks outside the dedicated coin slots.
+    pub fn player_copper_balance(&self) -> u64 {
+        self.player
+            .inventory
+            .slots
+            .iter()
+            .flatten()
+            .map(|stack| {
+                let copper = match stack.item_id {
+                    loot::ITEM_COPPER_COIN => 1,
+                    loot::ITEM_SILVER_COIN => 100,
+                    loot::ITEM_GOLD_COIN => 10_000,
+                    loot::ITEM_PLATINUM_COIN => 1_000_000,
+                    _ => 0,
+                };
+                copper * u64::from(stack.stack)
+            })
+            .sum()
+    }
+
+    // Stage change in a copy so a full purse never loses a partial payment.
+    fn set_player_copper(&mut self, balance: u64) -> bool {
+        let mut inventory = self.player.inventory.clone();
+        // Bound the allocation in split_coins even for an arbitrary u64 grant.
+        let capacity = inventory.slots.len() as u64 * u64::from(loot::COIN_MAX_STACK) * 1_000_000;
+        if balance > capacity {
+            return false;
+        }
+        for slot in &mut inventory.slots {
+            if slot.is_some_and(|stack| stack.is_coin()) {
+                *slot = None;
+            }
+        }
+        for stack in loot::split_coins(balance) {
+            if inventory.pickup_item(stack).is_some() {
+                return false;
+            }
+        }
+        self.player.inventory = inventory;
+        true
+    }
+
+    /// Pay exactly, leaving inventory unchanged if funds or room for change run out.
+    pub fn spend_player_copper(&mut self, cost: u64) -> bool {
+        cost == 0
+            || self
+                .player_copper_balance()
+                .checked_sub(cost)
+                .is_some_and(|balance| self.set_player_copper(balance))
+    }
+
+    /// Consolidate coins and credit the full amount if it fits in the inventory.
+    pub fn give_player_copper(&mut self, amount: u64) {
+        if amount > 0
+            && let Some(balance) = self.player_copper_balance().checked_add(amount)
+        {
+            self.set_player_copper(balance);
+        }
+    }
+
+    /// Current stock with happiness already included in the listed prices.
+    pub fn open_npc_shop(
+        &self,
+        npc_id: NpcId,
+        biome: TownBiome,
+        neighbors: &[NpcId],
+    ) -> ShopInventory {
+        let progression = self.events.progression;
+        let mult = calculate_happiness(npc_id, biome, neighbors).price_multiplier;
+        let context =
+            ShopWorldContext::new(biome, self.events.day_time, progression.is_hardmode(), mult)
+                .with_blood_moon(self.events.blood_moon)
+                .with_plantera_defeated(progression.contains(BossProgression::PLANTERA))
+                .with_golem_defeated(progression.contains(BossProgression::GOLEM));
+        npc_dialogue::build_npc_shop(npc_id, &context)
+    }
+
+    /// Buy the whole requested quantity at the live price, or leave the inventory intact.
+    pub fn buy_from_npc(
+        &mut self,
+        npc_id: NpcId,
+        biome: TownBiome,
+        neighbors: &[NpcId],
+        item_id: ItemId,
+        count: u16,
+    ) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let shop = self.open_npc_shop(npc_id, biome, neighbors);
+        let Some(entry) = shop.entries.iter().find(|entry| entry.item_id == item_id) else {
+            return false;
+        };
+        let cost = u64::from(entry.base_price_copper) * u64::from(count);
+        let before = self.player.inventory.slots;
+        if cost == 0 || !self.spend_player_copper(cost) {
+            return false;
+        }
+        let stack = ItemStack::new(item_id, count, self.max_stack_for(item_id));
+        if self.player.inventory.pickup_item(stack).is_some() {
+            self.player.inventory.slots = before;
+            return false;
+        }
+        true
+    }
+
+    /// Sell a whole stack for one fifth of its value, scaled and rounded once.
+    pub fn sell_to_npc(&mut self, slot_idx: usize, price_mult: f32) -> Option<u64> {
+        let stack = self
+            .player
+            .inventory
+            .slots
+            .get(slot_idx)
+            .copied()
+            .flatten()?;
+        if stack.is_coin() || stack.favorited || !price_mult.is_finite() || price_mult <= 0.0 {
+            return None;
+        }
+        let value =
+            u64::try_from(self.item_def(stack.item_id)?.value).ok()? * u64::from(stack.stack);
+        let payout = (value as f64 * f64::from(price_mult.clamp(0.75, 1.50)) / 5.0 + 0.5) as u64;
+        if payout == 0 {
+            return None;
+        }
+        let balance = self.player_copper_balance().checked_add(payout)?;
+        self.player.inventory.slots[slot_idx] = None;
+        if !self.set_player_copper(balance) {
+            self.player.inventory.slots[slot_idx] = Some(stack);
+            return None;
+        }
+        Some(payout)
+    }
+
+    /// Pay the Nurse's quote, restoring life and removing only the quoted debuffs.
+    pub fn nurse_heal_player(
+        &mut self,
+        biome: TownBiome,
+        neighbors: &[NpcId],
+    ) -> Option<NurseHealQuote> {
+        if !self.player.alive {
+            return None;
+        }
+        let before = self.player.vitals;
+        let missing = before.max_life.saturating_sub(before.life).max(0) as u32;
+        let debuffs: Vec<_> = self
+            .player
+            .buffs
+            .iter()
+            .map(|buff| buff.id)
+            .filter(|&id| {
+                self.catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.buff(id))
+                    // Starter debuffs plus Cursed Inferno, Venom and Mana Sickness.
+                    .map_or_else(
+                        || matches!(id.get(), 20..=27 | 39 | 70 | 94),
+                        |def| def.debuff,
+                    )
+            })
+            .collect();
+        if missing == 0 && debuffs.is_empty() {
+            return None;
+        }
+        let progression = self.events.progression;
+        let tier = ProgressionTier::from_progress(
+            progression.is_hardmode(),
+            progression.contains(BossProgression::PLANTERA),
+            progression.contains(BossProgression::GOLEM),
+        );
+        let nurse = NpcId::new(18).expect("valid Nurse ID");
+        let mult = calculate_happiness(nurse, biome, neighbors).price_multiplier;
+        let quote = npc_dialogue::quote_nurse_heal(missing, debuffs.len() as u8, tier, mult);
+        if !self.spend_player_copper(u64::from(quote.cost_copper)) {
+            return None;
+        }
+        for id in debuffs {
+            self.player.buffs.remove(id);
+        }
+        self.player.vitals.life = before.max_life;
+        self.record_vitals_change(before);
+        Some(quote)
+    }
+
+    /// Charge for the existing modifier before drawing a different prefix.
+    pub fn goblin_reforge_slot(
+        &mut self,
+        slot_idx: usize,
+        category: PrefixCategory,
+        biome: TownBiome,
+        neighbors: &[NpcId],
+    ) -> Option<(PrefixId, u64)> {
+        let mut stack = self
+            .player
+            .inventory
+            .slots
+            .get(slot_idx)
+            .copied()
+            .flatten()?;
+        let def = self.item_def(stack.item_id)?;
+        if stack.stack != 1 || stack.is_coin() || !(def.accessory || def.damage > 0) {
+            return None;
+        }
+        let goblin = NpcId::new(107).expect("valid Goblin Tinkerer ID");
+        let mult = calculate_happiness(goblin, biome, neighbors).price_multiplier;
+        let value = u32::try_from(def.value).ok()?;
+        let cost = u64::from(npc_dialogue::reforge_cost_copper(value, stack.prefix, mult));
+        if cost == 0 || !self.spend_player_copper(cost) {
+            return None;
+        }
+        let prefix = npc_dialogue::roll_reforge(category, stack.prefix, &mut self.reforge_rng);
+        stack.prefix = Some(prefix);
+        self.player.inventory.slots[slot_idx] = Some(stack);
+        Some((prefix, cost))
+    }
+
+    /// Ask the Guide for recipe indices in the current registry, including group matches.
+    pub fn guide_recipes_for_material(&self, material: ItemId) -> Vec<usize> {
+        npc_dialogue::guide_recipes_using(&self.recipes, material)
+    }
+
     /// Spawn a boss encounter anchored at the local player.
     ///
     /// Returns `false` while another boss encounter is still alive.
@@ -631,6 +882,47 @@ impl GameSession {
         self.active_boss = Some(BossEncounter::spawn(boss, anchor, 1.0));
         self.boss_loot_dropped = false;
         true
+    }
+
+    /// Break a Demon or Crimson Altar with the selected hammer and seed ore veins.
+    pub fn smash_altar(&mut self, pos: IVec2) -> Option<AltarSmashReport> {
+        let held = self.player.inventory.selected_item()?;
+        if !self.events.progression.is_hardmode()
+            || held.is_empty()
+            || self.item_def(held.item_id)?.hammer < 80
+            || self.world.get(pos)?.active?.get() != hardmode::ALTAR_TILE_ID
+        {
+            return None;
+        }
+        self.world.clear_tile(pos);
+        framing::reframe_with_neighbors(&mut self.world, pos);
+        enqueue_liquid_neighbors(&mut self.liquids, &self.world, pos);
+        Some(hardmode::smash_altar(
+            &mut self.world,
+            &mut self.hardmode_ores,
+            self.rock_y,
+            self.underworld_y,
+            &mut self.hardmode_rng,
+        ))
+    }
+
+    /// Spray a 60-tile cone from the player's center and return the changed tile count.
+    pub fn use_clentaminator(
+        &mut self,
+        direction: IVec2,
+        solution: ClentaminatorSolution,
+    ) -> usize {
+        let report = hardmode::apply_clentaminator_cone(
+            &mut self.world,
+            player_tile(&self.player),
+            direction,
+            solution,
+            CLENTAMINATOR_RANGE,
+        );
+        if report.converted > 0 {
+            self.refresh_biome();
+        }
+        report.converted as usize
     }
 
     /// Replace the recipe registry with every group and recipe from a decoded
@@ -799,7 +1091,17 @@ impl GameSession {
             None
         };
 
-        // 4. Natural spawning, projectile use, bosses, NPCs, and combat hits.
+        // 4. Spread before the periodic biome scan and natural spawning.
+        if self.hardmode_spread_enabled
+            && self.events.progression.is_hardmode()
+            && tick % HARDMODE_SPREAD_INTERVAL == 0
+        {
+            hardmode::step_biome_spread(
+                &mut self.world,
+                self.events.progression.contains(BossProgression::PLANTERA),
+                &mut self.hardmode_rng,
+            );
+        }
         if tick % 30 == 0 {
             self.refresh_biome();
         }
@@ -1117,6 +1419,9 @@ impl GameSession {
         let Some(tile_id) = self.world.get(pos).and_then(|cell| cell.active) else {
             return false;
         };
+        if tile_id.get() == hardmode::ALTAR_TILE_ID {
+            return self.smash_altar(pos).is_some();
+        }
         let tile_def = self.tile_def(tile_id);
         let drop_item = tile_def.and_then(|def| def.drop_item);
         if self.catalog.is_some()
@@ -1759,43 +2064,47 @@ impl GameSession {
         let target_alive = self.player.alive;
         let is_day = self.events.day_time;
         let mut shots: Vec<BossProjectileSpawn> = Vec::new();
-        let mut milestone = None;
         let mut defeated_loot = None;
-        let loot_already_dropped = self.boss_loot_dropped;
         if let Some(boss) = self.active_boss.as_mut() {
-            let was_alive = boss.phase.is_alive();
             shots = boss.step(center, target_alive, is_day, true);
-            if matches!(boss.phase, BossPhase::Defeated) {
-                if was_alive {
-                    milestone = boss_milestone(boss.kind);
-                }
-                if !loot_already_dropped {
-                    let position = boss
-                        .parts
-                        .first()
-                        .map(|part| {
-                            Vec2::new(
-                                part.position.x + part.width * 0.5,
-                                part.position.y + part.height * 0.5,
-                            )
-                        })
-                        .unwrap_or(center);
-                    defeated_loot = Some((boss.kind, position));
-                }
+            // damage_part can finish an encounter between session ticks.
+            if matches!(boss.phase, BossPhase::Defeated) && !self.boss_loot_dropped {
+                let position = boss
+                    .parts
+                    .first()
+                    .map(|part| {
+                        Vec2::new(
+                            part.position.x + part.width * 0.5,
+                            part.position.y + part.height * 0.5,
+                        )
+                    })
+                    .unwrap_or(center);
+                defeated_loot = Some((boss.kind, position));
             }
         }
         for shot in shots {
             self.spawn_boss_projectile(shot);
         }
-        if let Some((kind, position)) = defeated_loot {
-            self.boss_loot_dropped = true;
-            self.drop_boss_loot(kind, position);
+        let Some((kind, position)) = defeated_loot else {
+            return Vec::new();
+        };
+        self.boss_loot_dropped = true;
+        self.drop_boss_loot(kind, position);
+        let Some(milestone) = boss_milestone(kind) else {
+            return Vec::new();
+        };
+        let notices = self.events.defeat_boss(milestone);
+        if notices.contains(&WorldEventNotice::HardmodeActivated) {
+            let hallow_on_right = self.hardmode_rng.chance(1, 2);
+            self.last_hardmode_report = Some(hardmode::trigger_hardmode_v_stripe(
+                &mut self.world,
+                self.evil == EvilKind::Crimson,
+                hallow_on_right,
+                &mut self.hardmode_rng,
+            ));
+            self.refresh_biome();
         }
-        if let Some(milestone) = milestone {
-            self.events.defeat_boss(milestone)
-        } else {
-            Vec::new()
-        }
+        notices
     }
 
     fn spawn_boss_projectile(&mut self, shot: BossProjectileSpawn) {
@@ -2474,6 +2783,7 @@ fn fallback_item_def(id: ItemId) -> Option<ItemDef> {
         },
         8 => ItemDef {
             use_style: UseStyle::HoldUp,
+            value: 50,
             create_tile: Some(raw_tile(4)),
             consumable: true,
             ..base_fallback_item(id, 99)
@@ -2518,7 +2828,13 @@ fn fallback_item_def(id: ItemId) -> Option<ItemDef> {
             use_ammo: 1,
             ..base_fallback_item(id, 1)
         },
+        // The loot table currently drops a different ID from the catalog Pwnhammer.
+        raw if raw == ITEM_PWNHAMMER || raw == loot::ITEM_PWNHAMMER.get() => ItemDef {
+            hammer: 80,
+            ..base_fallback_item(id, 1)
+        },
         ITEM_COPPER_SHORTSWORD => ItemDef {
+            value: 100,
             damage: 7,
             use_time: 12,
             use_animation: 12,
@@ -3567,6 +3883,352 @@ mod tests {
             floor_y,
             height as i32 - 1,
         )
+    }
+
+    #[test]
+    fn coin_purse_makes_exact_change_and_consolidates_all_denominations() {
+        let mut session = flat_session(24, 18, 12, 10);
+        session.player.inventory.slots[9] = Some(ItemStack::new(item(73), 1, 100));
+        assert_eq!(session.player_copper_balance(), 10_000);
+        assert!(session.spend_player_copper(150));
+        assert_eq!(session.player.inventory.count_item(item(73)), 0);
+        assert_eq!(session.player.inventory.count_item(item(72)), 98);
+        assert_eq!(session.player.inventory.count_item(item(71)), 50);
+        session.give_player_copper(990_150);
+        assert_eq!(session.player_copper_balance(), 1_000_000);
+        assert_eq!(session.player.inventory.count_item(item(74)), 1);
+        let before = session.player.inventory.clone();
+        assert!(!session.spend_player_copper(1_000_001));
+        session.give_player_copper(u64::MAX);
+        assert_eq!(session.player.inventory, before);
+        assert!(session.spend_player_copper(1_000_000));
+        assert_eq!(session.player_copper_balance(), 0);
+        assert_eq!(
+            session.player.inventory.count_item(item(8)),
+            u32::from(STARTER_TORCHES)
+        );
+    }
+
+    #[test]
+    fn merchant_charges_the_live_price_and_buys_back_a_whole_stack() {
+        let mut session = flat_session(24, 18, 12, 10).with_catalog(GameCatalog::starter_vanilla());
+        let merchant = NpcId::new(17).unwrap();
+        let biome = TownBiome::Forest;
+        let neighbors = [NpcId::new(22).unwrap()];
+        let shop = session.open_npc_shop(merchant, biome, &neighbors);
+        let potion = item(28);
+        let entry = shop
+            .entries
+            .iter()
+            .find(|entry| entry.item_id == potion)
+            .unwrap();
+        let mult = calculate_happiness(merchant, biome, &neighbors).price_multiplier;
+        assert_eq!(entry.base_price_copper, (300.0 * mult + 0.5) as u32);
+        assert!(entry.base_price_copper < 300);
+        assert!(!session.buy_from_npc(merchant, biome, &neighbors, potion, 1));
+        session.give_player_copper(10_000);
+        assert!(!session.buy_from_npc(merchant, biome, &neighbors, potion, 0));
+        assert!(!session.buy_from_npc(merchant, biome, &neighbors, item(88), 1));
+        assert!(session.buy_from_npc(merchant, biome, &neighbors, potion, 3));
+        let paid = 3 * u64::from(entry.base_price_copper);
+        assert_eq!(session.player_copper_balance(), 10_000 - paid);
+        assert_eq!(session.player.inventory.count_item(potion), 3);
+        let slot = session
+            .player
+            .inventory
+            .slots
+            .iter()
+            .position(|slot| slot.is_some_and(|s| s.item_id == potion))
+            .unwrap();
+        assert_eq!(session.sell_to_npc(slot, 0.9), Some(162));
+        assert_eq!(session.player_copper_balance(), 10_000 - paid + 162);
+        assert_eq!(session.player.inventory.count_item(potion), 0);
+        session.events.day_time = false;
+        assert!(
+            session
+                .open_npc_shop(merchant, biome, &neighbors)
+                .entries
+                .iter()
+                .any(|entry| entry.item_id == item(88))
+        );
+    }
+
+    #[test]
+    fn full_inventory_rolls_back_partial_purchases_change_and_sales() {
+        let mut session = flat_session(24, 18, 12, 10);
+        let merchant = NpcId::new(17).unwrap();
+        session.give_player_copper(10_000);
+        session.player.inventory.slots[..crate::inventory::MAIN_SLOTS].fill(Some(ItemStack::new(
+            item(28),
+            30,
+            30,
+        )));
+        session.player.inventory.slots[0].as_mut().unwrap().stack = 29;
+        let before = session.player.inventory.clone();
+        assert!(!session.buy_from_npc(merchant, TownBiome::Forest, &[], item(28), 2));
+        assert_eq!(session.player.inventory, before);
+        for slot in &mut session.player.inventory.slots {
+            slot.get_or_insert(ItemStack::new(item(9), 1, 999));
+        }
+        session.player.inventory.slots[0] = Some(ItemStack::new(item(28), 2, 30));
+        let before = session.player.inventory.clone();
+        assert!(!session.spend_player_copper(1));
+        assert_eq!(session.sell_to_npc(0, 1.0), None);
+        assert_eq!(session.player.inventory, before);
+    }
+
+    #[test]
+    fn nurse_charges_the_quoted_debuffs_preserves_buffs_and_shows_actual_healing() {
+        let mut session = flat_session(24, 18, 12, 10).with_catalog(GameCatalog::starter_vanilla());
+        session.events.defeat_boss(BossProgression::WALL_OF_FLESH);
+        session.events.defeat_boss(BossProgression::PLANTERA);
+        let biome = TownBiome::Hallow;
+        let neighbors = [NpcId::new(19).unwrap()];
+        let poison = tr_core::BuffId::new(20).unwrap();
+        let venom = tr_core::BuffId::new(70).unwrap();
+        let regen = tr_core::BuffId::new(2).unwrap();
+        for id in [poison, venom, regen] {
+            assert!(session.player.buffs.add(id, 90));
+        }
+        session.player.vitals.life -= 40;
+        let before = session.player.clone();
+        assert_eq!(session.nurse_heal_player(biome, &neighbors), None);
+        assert_eq!(session.player, before);
+        assert!(!has_text(&session, CombatTextKind::HealLife, 40));
+        session.give_player_copper(10_000);
+        let mult = calculate_happiness(NpcId::new(18).unwrap(), biome, &neighbors).price_multiplier;
+        let expected = npc_dialogue::quote_nurse_heal(40, 2, ProgressionTier::PostPlantera, mult);
+        assert_eq!(session.nurse_heal_player(biome, &neighbors), Some(expected));
+        assert_eq!(
+            session.player_copper_balance(),
+            10_000 - u64::from(expected.cost_copper)
+        );
+        assert_eq!(session.player.vitals.life, session.player.vitals.max_life);
+        assert_eq!(session.player.buffs.len(), 1);
+        assert_eq!(session.player.buffs.remaining_ticks(regen), Some(90));
+        assert!(has_text(&session, CombatTextKind::HealLife, 40));
+        assert_eq!(session.nurse_heal_player(biome, &neighbors), None);
+    }
+
+    #[test]
+    fn goblin_prices_the_current_prefix_and_only_rolls_after_payment() {
+        let mut session = flat_session(24, 18, 12, 10).with_catalog(GameCatalog::starter_vanilla());
+        session.player.inventory.slots[4] = Some(ItemStack::new(item(24), 1, 1));
+        let biome = TownBiome::Underground;
+        let neighbors = [NpcId::new(124).unwrap()];
+        let category = PrefixCategory::Melee;
+        let mult =
+            calculate_happiness(NpcId::new(107).unwrap(), biome, &neighbors).price_multiplier;
+        let rng = session.reforge_rng;
+        assert_eq!(
+            session.goblin_reforge_slot(4, category, biome, &neighbors),
+            None
+        );
+        assert_eq!(session.reforge_rng, rng);
+        session.give_player_copper(10_000);
+        let mut current = None;
+        for _ in 0..3 {
+            let before = session.player_copper_balance();
+            let expected = npc_dialogue::reforge_cost_copper(500, current, mult);
+            let (prefix, cost) = session
+                .goblin_reforge_slot(4, category, biome, &neighbors)
+                .unwrap();
+            assert_ne!(Some(prefix), current);
+            assert!(npc_dialogue::prefixes_for_category(category).contains(&prefix));
+            assert_eq!(
+                session.player.inventory.slots[4].unwrap().prefix,
+                Some(prefix)
+            );
+            assert_eq!(cost, u64::from(expected));
+            assert_eq!(session.player_copper_balance(), before - cost);
+            current = Some(prefix);
+        }
+    }
+
+    #[test]
+    fn guide_finds_the_torch_recipe_using_gel() {
+        let session = flat_session(24, 18, 12, 10);
+        let recipes = session.guide_recipes_for_material(loot::ITEM_GEL);
+        assert!(recipes.iter().any(|&index| {
+            let recipe = &session.recipes.recipes()[index];
+            recipe.output_item == item(ITEM_TORCH) && recipe.output_count == 3
+        }));
+    }
+
+    fn stone_session() -> GameSession {
+        let mut session = flat_session(64, 48, 12, 32);
+        for y in 12..48 {
+            for x in 0..64 {
+                session.world.set_tile(IVec2::new(x, y), tile(1));
+            }
+        }
+        session
+    }
+
+    fn defeat_wall(session: &mut GameSession) -> SessionTickSummary {
+        assert!(session.spawn_boss(BossKind::WallOfFlesh));
+        let boss = session.active_boss.as_mut().unwrap();
+        assert!(boss.damage_part(0, 100_000) > 0);
+        session.step(SessionInput::default())
+    }
+
+    #[test]
+    fn wall_defeat_converts_both_arms_once_and_unlocks_shop_stock() {
+        let mut session = stone_session();
+        let steampunker = NpcId::new(178).unwrap();
+        let sells_sprayer = |s: &GameSession| {
+            s.open_npc_shop(steampunker, TownBiome::Forest, &[])
+                .entries
+                .iter()
+                .any(|entry| entry.item_id == item(779))
+        };
+        assert!(!sells_sprayer(&session));
+        assert!(session.last_hardmode_report.is_none());
+        let summary = defeat_wall(&mut session);
+        assert!(
+            summary
+                .events
+                .contains(&WorldEventNotice::HardmodeActivated)
+        );
+        assert!(session.events.progression.is_hardmode());
+        assert!(sells_sprayer(&session));
+        let report = session.last_hardmode_report.unwrap();
+        assert!(report.evil_converted > 0 && report.hallow_converted > 0);
+        let count = |raw| {
+            session
+                .world
+                .cells()
+                .iter()
+                .filter(|cell| cell.active == Some(tile(raw)))
+                .count() as u32
+        };
+        assert_eq!(count(25), report.evil_converted);
+        assert_eq!(count(117), report.hallow_converted);
+        let rng = session.hardmode_rng.clone();
+        assert!(
+            !defeat_wall(&mut session)
+                .events
+                .contains(&WorldEventNotice::HardmodeActivated)
+        );
+        assert_eq!(session.last_hardmode_report, Some(report));
+        assert_eq!(session.hardmode_rng, rng);
+    }
+
+    #[test]
+    fn generated_crimson_world_keeps_its_evil_on_wall_defeat() {
+        let generated = generate_world(WorldGenConfig::new(
+            329,
+            WorldSize::Custom {
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            EvilKind::Crimson,
+        ));
+        let mut session = GameSession::from_generated(generated);
+        let crimstone = |s: &GameSession| {
+            s.world
+                .cells()
+                .iter()
+                .filter(|cell| cell.active == Some(tile(203)))
+                .count()
+        };
+        let before = crimstone(&session);
+        defeat_wall(&mut session);
+        assert!(crimstone(&session) > before);
+    }
+
+    #[test]
+    fn altar_requires_hardmode_and_a_held_hammer_and_seeds_ore_once() {
+        let mut session = stone_session();
+        let pos = IVec2::new(35, 11);
+        session.world.set_tile(pos, tile(hardmode::ALTAR_TILE_ID));
+        session.player.inventory.slots[0] = Some(ItemStack::new(loot::ITEM_PWNHAMMER, 1, 1));
+        let rng = session.hardmode_rng.clone();
+        assert!(session.smash_altar(pos).is_none());
+        session.events.defeat_boss(BossProgression::WALL_OF_FLESH);
+        session.player.inventory.select_hotbar(3);
+        assert!(!session.mine_tile(pos));
+        let mut weak = base_fallback_item(item(7), 1);
+        weak.hammer = 79;
+        let mut catalog = GameCatalog::default();
+        catalog.items.push(weak);
+        session.set_catalog(catalog);
+        session.player.inventory.slots[3] = Some(ItemStack::new(item(7), 1, 1));
+        assert!(session.smash_altar(pos).is_none());
+        session.player.inventory.select_hotbar(0);
+        assert!(session.smash_altar(IVec2::new(35, 12)).is_none());
+        assert_eq!(session.hardmode_rng, rng);
+        let report = session.smash_altar(pos).unwrap();
+        assert_eq!(session.world.get(pos).unwrap().active, None);
+        assert_eq!(session.hardmode_ores.tier1_ore, Some(report.ore));
+        assert!(report.tiles_placed > 0);
+        assert_eq!(
+            session
+                .world
+                .cells()
+                .iter()
+                .filter(|cell| cell.active == Some(report.ore.tile_id()))
+                .count(),
+            report.tiles_placed as usize
+        );
+        assert!(session.smash_altar(pos).is_none());
+        assert_eq!(session.hardmode_ores.altars_smashed, 1);
+
+        session.world.set_tile(pos, tile(hardmode::ALTAR_TILE_ID));
+        session.player.inventory.slots[0] = Some(ItemStack::new(item(ITEM_PWNHAMMER), 1, 1));
+        let summary = session.step(SessionInput {
+            mine_tile: Some(pos),
+            ..SessionInput::default()
+        });
+        assert_eq!(summary.tiles_mined, 1);
+        assert_eq!(session.hardmode_ores.altars_smashed, 2);
+    }
+
+    #[test]
+    fn spread_requires_opt_in_and_hardmode_and_uses_plantera_rate() {
+        let mut session = stone_session();
+        session.world.set_tile(IVec2::new(30, 20), tile(25));
+        let mut rng = session.hardmode_rng.clone();
+        assert!(!session.hardmode_spread_enabled);
+        session.hardmode_spread_enabled = true;
+        session.tick = HARDMODE_SPREAD_INTERVAL - 1;
+        session.step(SessionInput::default());
+        assert_eq!(session.hardmode_rng, rng);
+        session.events.defeat_boss(BossProgression::WALL_OF_FLESH);
+        session.hardmode_spread_enabled = false;
+        session.tick = 2 * HARDMODE_SPREAD_INTERVAL - 1;
+        session.step(SessionInput::default());
+        assert_eq!(session.hardmode_rng, rng);
+        session.hardmode_spread_enabled = true;
+        session.events.defeat_boss(BossProgression::PLANTERA);
+        session.tick = 3 * HARDMODE_SPREAD_INTERVAL - 2;
+        session.step(SessionInput::default());
+        assert_eq!(session.hardmode_rng, rng);
+        let mut expected = session.world.clone();
+        assert!(hardmode::step_biome_spread(&mut expected, true, &mut rng).converted > 0);
+        session.step(SessionInput::default());
+        assert_eq!(session.world.cells(), expected.cells());
+        assert_eq!(session.hardmode_rng, rng);
+    }
+
+    #[test]
+    fn green_solution_cleanses_only_in_the_aimed_cone() {
+        let mut session = flat_session(90, 24, 16, 12);
+        let center = player_tile(&session.player);
+        let ahead = IVec2::new(center.x + 2, center.y);
+        let behind = IVec2::new(center.x - 2, center.y);
+        let far = IVec2::new(center.x + 61, center.y);
+        for pos in [ahead, behind, far] {
+            session.world.set_tile(pos, tile(25));
+        }
+        assert_eq!(
+            session.use_clentaminator(IVec2::new(1, 0), ClentaminatorSolution::Green),
+            1
+        );
+        assert_eq!(session.world.get(ahead).unwrap().active, Some(tile(1)));
+        for pos in [behind, far] {
+            assert_eq!(session.world.get(pos).unwrap().active, Some(tile(25)));
+        }
     }
 
     fn has_text(session: &GameSession, kind: CombatTextKind, value: i32) -> bool {
