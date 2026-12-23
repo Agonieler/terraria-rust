@@ -19,12 +19,21 @@ use tr_render::{Camera2D, TILE_SIZE_PX, software::encode_png};
 use tr_sim::catalog::GameCatalog;
 use tr_sim::tiles::{WorldTiles, coating};
 
-const USAGE: &str = "tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]\ntr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]";
+const USAGE: &str = "tr-app render-world --content-dir <Content> --world <wld> --out <png> [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0]
+tr-app live-render --host <host:port> --content-dir <Content> --out <png> [--name <player>] [--width 1280] [--height 720] [--x <tile_x>] [--y <tile_y>] [--zoom 2.0] [--timeout-ms 15000]
+tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <trcat>] [--recipes <trrec>] [--ticks 30] [--width 1280] [--height 720] [--zoom 2.0]
+tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 enum Source {
     Save(PathBuf),
+    Demo {
+        world: PathBuf,
+        catalog: Option<PathBuf>,
+        recipes: Option<PathBuf>,
+        ticks: u32,
+    },
     Live {
         host: String,
         config: LiveClientConfig,
@@ -288,11 +297,13 @@ struct Options {
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
-        let live = match args.next().as_deref().and_then(|s| s.to_str()) {
-            Some("render-world") => false,
-            Some("live-render") => true,
+        let (live, demo) = match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("render-world") => (false, false),
+            Some("live-render") => (true, false),
+            Some("play-demo") => (false, true),
             _ => return Err(USAGE.into()),
         };
+        let (mut catalog, mut recipes, mut ticks) = (None, None, 30u32);
         let mut host = None;
         let mut config = LiveClientConfig::default();
         let mut timeout_ms = 15000u64;
@@ -308,6 +319,9 @@ impl Options {
             match key {
                 "--content-dir" => content = Some(value.into()),
                 "--world" if !live => world = Some(PathBuf::from(value)),
+                "--catalog" if demo => catalog = Some(value.into()),
+                "--recipes" if demo => recipes = Some(value.into()),
+                "--ticks" if demo => ticks = value.to_string_lossy().parse().map_err(invalid)?,
                 "--host" if live => host = Some(value.into_string().map_err(|_| "invalid host")?),
                 "--name" if live => {
                     config.player_name = value.into_string().map_err(|_| "invalid name")?
@@ -318,8 +332,8 @@ impl Options {
                 "--out" => out = Some(value.into()),
                 "--width" => width = value.to_string_lossy().parse().map_err(invalid)?,
                 "--height" => height = value.to_string_lossy().parse().map_err(invalid)?,
-                "--x" => x = Some(value.to_string_lossy().parse().map_err(invalid)?),
-                "--y" => y = Some(value.to_string_lossy().parse().map_err(invalid)?),
+                "--x" if !demo => x = Some(value.to_string_lossy().parse().map_err(invalid)?),
+                "--y" if !demo => y = Some(value.to_string_lossy().parse().map_err(invalid)?),
                 "--zoom" => {
                     zoom = value
                         .to_string_lossy()
@@ -346,6 +360,13 @@ impl Options {
                     config,
                     timeout: Duration::from_millis(timeout_ms),
                 }
+            } else if demo {
+                Source::Demo {
+                    world: world.ok_or("missing --world")?,
+                    catalog,
+                    recipes,
+                    ticks,
+                }
             } else {
                 Source::Save(world.ok_or("missing --world")?)
             },
@@ -361,6 +382,14 @@ impl Options {
     fn run(self) -> AppResult<()> {
         let start = Instant::now();
         let (snapshot, live) = match self.source {
+            Source::Demo {
+                ref world,
+                ref catalog,
+                ref recipes,
+                ticks,
+            } => {
+                return demo::run(&self, world, catalog.as_deref(), recipes.as_deref(), ticks);
+            }
             Source::Save(path) => (
                 WorldSnapshot::from_world(&World::decode(&fs::read(path)?)?)?,
                 None,
@@ -422,16 +451,518 @@ impl Options {
     }
 }
 
+mod demo {
+    use super::*;
+    use std::path::Path;
+    use tr_app::entity_renderer::{
+        DroppedItemVisual, EntityScene, NpcVisual, PlayerVisual, VanillaHudState,
+        render_entity_scene,
+    };
+    use tr_app::save_bridge::world_to_session;
+    use tr_core::{Color, ItemId, NpcId, TileId};
+    use tr_sim::inventory::ItemStack;
+    use tr_sim::npc::{Npc, vanilla_template};
+    use tr_sim::recipes::VanillaRecipeBook;
+    use tr_sim::session::{GameSession, SessionInput};
+    use tr_sim::tiles::Slope;
+
+    fn load_catalog(path: &Path) -> AppResult<GameCatalog> {
+        let catalog = GameCatalog::from_bytes(&fs::read(path)?)?;
+        let counts = [
+            catalog.tiles.len(),
+            catalog.walls.len(),
+            catalog.items.len(),
+            catalog.npcs.len(),
+            catalog.projectiles.len(),
+            catalog.buffs.len(),
+        ];
+        if counts
+            != [
+                tr_core::TILE_COUNT,
+                tr_core::WALL_COUNT,
+                tr_core::ITEM_COUNT,
+                tr_core::NPC_COUNT,
+                tr_core::PROJECTILE_COUNT,
+                tr_core::BUFF_COUNT,
+            ]
+        {
+            return Err(format!(
+                "incomplete release {} catalog {counts:?}",
+                tr_core::CUR_RELEASE
+            )
+            .into());
+        }
+        let [tiles, walls, items, npcs, projectiles, buffs] = counts;
+        println!(
+            "Catalog loaded ({tiles} tiles, {walls} walls, {items} items, {npcs} NPCs, {projectiles} projectiles, {buffs} buffs)"
+        );
+        Ok(catalog)
+    }
+
+    fn solid(id: TileId, catalog: Option<&GameCatalog>) -> bool {
+        if let Some(tile) = catalog.and_then(|c| c.tile(id)) {
+            return tile.solid || tile.solid_top;
+        }
+        // Common plants, trunks, saplings, vines and decorative piles.
+        !matches!(id.get(), 3..=5 | 20 | 24 | 27 | 32 | 52 | 61 | 62 | 73 | 74 |
+            82..=84 | 110 | 113 | 115 | 165 | 184..=187 | 201 | 205 | 227 | 233 |
+            314 | 323 | 583..=589 | 596 | 616 | 634)
+    }
+
+    // Find two adjacent columns at the same height, with room for the
+    // entire player body. Return the center of the supporting edge.
+    fn ground(session: &GameSession, target: IVec2) -> AppResult<Vec2> {
+        let surface = |x, y| {
+            let cell = session.world.get(IVec2::new(x, y))?;
+            if cell.actuated || !solid(cell.active?, session.catalog()) {
+                return None;
+            }
+            Some(cell.slope)
+        };
+        for x in [
+            target.x,
+            target.x - 1,
+            target.x + 1,
+            target.x - 2,
+            target.x + 2,
+        ] {
+            for y in target.y - 16..=target.y + 64 {
+                let Some(slope @ (Slope::Full | Slope::HalfBrick)) = surface(x, y) else {
+                    continue;
+                };
+                if surface(x - 1, y) == Some(slope)
+                    && (y - 3..y)
+                        .all(|row| surface(x, row).is_none() && surface(x - 1, row).is_none())
+                {
+                    let extra = if slope == Slope::HalfBrick { 8. } else { 0. };
+                    return Ok(Vec2::new(
+                        x as f32 * TILE_SIZE_PX,
+                        y as f32 * TILE_SIZE_PX + extra,
+                    ));
+                }
+            }
+        }
+        Err(format!("no flat ground near ({}, {})", target.x, target.y).into())
+    }
+
+    const HOTBAR: [(u16, u16); 10] = [
+        (3507, 1),
+        (3509, 1),
+        (3508, 1),
+        (8, 20),
+        (39, 1),
+        (28, 3),
+        (2, 40),
+        (3, 25),
+        (9, 30),
+        (23, 8),
+    ];
+
+    fn populate(session: &mut GameSession) -> AppResult<()> {
+        let spawn = session.player.spawn;
+        if !session.world.bounds().contains(spawn) {
+            return Err("spawn outside world".into());
+        }
+        let target = |offset| IVec2::new(spawn.x + 1 + offset, spawn.y);
+        let feet = ground(session, target(0))?;
+        let body = &mut session.player.body;
+        body.position = feet - Vec2::new(body.width * 0.5, body.height);
+        body.on_ground = true;
+        for (slot, (id, count)) in HOTBAR.into_iter().enumerate() {
+            let id = ItemId::new(id)?;
+            let limit = session
+                .catalog()
+                .and_then(|c| c.item(id))
+                .map_or(if count == 1 { 1 } else { 9999 }, |item| item.max_stack);
+            session.player.inventory.slots[slot] = Some(ItemStack::new(id, count, limit));
+        }
+        session.player.inventory.select_hotbar(1);
+
+        for (id, offset, width, height) in
+            [(22, -5, 18., 40.), (46, -13, 18., 20.), (1, 10, 24., 18.)]
+        {
+            let mut template = vanilla_template(NpcId::new(id)?);
+            template.width = width;
+            template.height = height;
+            if id == 46 {
+                template.friendly = true;
+                template.life = 5;
+                template.damage = 0;
+            }
+            let pos = ground(session, target(offset))? - Vec2::new(width * 0.5, height);
+            let mut npc = Npc::new(template, pos);
+            npc.on_ground = true;
+            npc.direction = if offset < 0 { 1 } else { -1 };
+            session.npcs.spawn(npc).ok_or("NPC pool full")?;
+        }
+        for (id, offset) in [(9, 5), (23, 7)] {
+            let pos = ground(session, target(offset))? - Vec2::new(6., 24.);
+            let stack = ItemStack::new(ItemId::new(id)?, 1, 9999);
+            if !session.dropped_items.spawn(pos, Vec2::ZERO, stack) {
+                return Err("item pool full".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(session: &mut GameSession, ticks: u32) {
+        // The NPC and dropped-item pools treat every active cell as a
+        // collider. Exclude local non-solid decorations during physics
+        // and restore them before presenting the original terrain.
+        let spawn = session.player.spawn;
+        let mut decorations = Vec::new();
+        for y in spawn.y - 24..=spawn.y + 64 {
+            for x in spawn.x - 16..=spawn.x + 16 {
+                let pos = IVec2::new(x, y);
+                if let Some(cell) = session.world.get(pos)
+                    && !cell.actuated
+                    && cell.active.is_some_and(|id| !solid(id, session.catalog()))
+                {
+                    session.world.get_mut(pos).unwrap().actuated = true;
+                    decorations.push(pos);
+                }
+            }
+        }
+        for _ in 0..ticks {
+            session.step(SessionInput::default());
+        }
+        for pos in decorations {
+            session.world.get_mut(pos).unwrap().actuated = false;
+        }
+    }
+
+    fn snapshot(session: &GameSession) -> EntityScene {
+        let player = &session.player;
+        let inventory = &player.inventory;
+        let light = |pos: Vec2| {
+            session
+                .light
+                .sample(tr_app::game_driver::world_to_tile(pos))
+                .channels()
+        };
+        let mut scene = EntityScene {
+            players: vec![PlayerVisual {
+                position: player.body.position,
+                body_frame: 3,
+                held_item: inventory.selected_item().map(|s| s.item_id.get()),
+                light: light(tr_app::game_driver::player_center(session)),
+                ..PlayerVisual::default()
+            }],
+            hud: Some(VanillaHudState {
+                life: player.vitals.life,
+                max_life: player.vitals.max_life,
+                mana: player.vitals.mana,
+                max_mana: player.vitals.max_mana,
+                hotbar: std::array::from_fn(|i| {
+                    inventory.slots[i].map(|s| (s.item_id.get(), s.stack))
+                }),
+                selected_slot: inventory.selected_hotbar,
+            }),
+            ..EntityScene::default()
+        };
+        for npc in session.npcs.slots.iter().filter(|n| n.active) {
+            let id = npc.npc_id.get();
+            let (frame_count, frame, tint) = match id {
+                22 => (26, 0, Color::WHITE),
+                46 => (7, 0, Color::WHITE),
+                1 => (2, u8::from(!npc.on_ground), Color::rgba(0, 80, 255, 200)),
+                _ => continue,
+            };
+            scene.npcs.push(NpcVisual {
+                npc_id: id,
+                position: npc.position,
+                size: Vec2::new(npc.width, npc.height),
+                facing_right: npc.direction > 0,
+                frame,
+                frame_count,
+                tint,
+                hp_ratio: Some(npc.life as f32 / npc.max_life as f32),
+                light: light(npc.center()),
+            });
+        }
+        for item in session.dropped_items.items.iter().filter(|s| s.active) {
+            // Simulation positions are the top left of a 12 × 12 pickup.
+            let position = item.position + Vec2::new(6., 6.);
+            scene.dropped_items.push(DroppedItemVisual {
+                item_id: item.stack.item_id.get(),
+                position,
+                light: light(position),
+            });
+        }
+        scene
+    }
+
+    pub(super) fn run(
+        opts: &Options,
+        world: &Path,
+        catalog: Option<&Path>,
+        recipes: Option<&Path>,
+        ticks: u32,
+    ) -> AppResult<()> {
+        let catalog = catalog.map(load_catalog).transpose()?;
+        let world = World::decode(&fs::read(world)?)?;
+        let mut session = world_to_session(&world, catalog)?;
+        let mut header = world.header;
+        if let Some(path) = recipes {
+            let book = VanillaRecipeBook::decode_binary(&fs::read(path)?)?;
+            session.load_vanilla_recipe_book(&book);
+            let recipes = session.recipes.len();
+            let groups = session.recipes.groups().len();
+            if recipes == 0 || recipes != book.recipes().len() || groups != book.groups().len() {
+                return Err("incomplete recipe registry".into());
+            }
+            println!("Loaded {recipes} recipes in {groups} groups");
+        }
+        populate(&mut session)?;
+        advance(&mut session, ticks);
+        header.time = session.events.time;
+        header.daytime = session.events.day_time;
+        header.blood_moon = session.events.blood_moon;
+        header.eclipse = session.events.solar_eclipse;
+        header.moon_phase = i32::from(session.events.moon_phase.index());
+        let scene = snapshot(&session);
+        let feet = session.player.body.position + Vec2::new(10., 42.);
+        let camera = Camera2D::new(
+            feet - Vec2::new(0., 48.),
+            opts.zoom,
+            Rect::new(0, 0, opts.width, opts.height),
+        );
+        let mut cache = TextureCache::new(&opts.content);
+        let mut image = render_world(&session.world, &header, camera, &mut cache)?;
+        render_entity_scene(&mut image, &camera, &mut cache, &scene)?;
+        fs::write(&opts.out, encode_png(&image))?;
+        println!(
+            "{} (seed {}, release {}), tick {}, player feet ({}, {}), {} NPCs, {} drops, {}x{} @ {}x -> {}",
+            header.name,
+            header.seed,
+            tr_core::CUR_RELEASE,
+            session.tick,
+            feet.x,
+            feet.y,
+            scene.npcs.len(),
+            scene.dropped_items.len(),
+            opts.width,
+            opts.height,
+            opts.zoom,
+            opts.out.display()
+        );
+        Ok(())
+    }
+}
+
+const MIX_RATE: u32 = 44_100;
+
+struct AudioOptions {
+    content: PathBuf,
+    out: PathBuf,
+    sfx: Option<PathBuf>,
+    music_index: usize,
+    frames: usize,
+}
+
+impl AudioOptions {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> AppResult<Self> {
+        use std::path::Component;
+
+        let (mut content, mut out, mut sfx) = (None, None, None);
+        let (mut music_index, mut seconds) = (0, 2.0f64);
+        while let Some(flag) = args.next() {
+            let key = flag.to_str().ok_or("invalid option")?;
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {key}"))?;
+            match key {
+                "--content-dir" => content = Some(value.into()),
+                "--out" => out = Some(value.into()),
+                "--sfx" => {
+                    let path = PathBuf::from(value);
+                    let path = path.strip_prefix("Sounds").unwrap_or(&path);
+                    if path.as_os_str().is_empty()
+                        || !path
+                            .components()
+                            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                    {
+                        return Err("--sfx must be a relative path under Sounds".into());
+                    }
+                    sfx = Some(path.to_owned());
+                }
+                "--music-index" => {
+                    music_index = value
+                        .to_string_lossy()
+                        .parse()
+                        .map_err(|_| "invalid --music-index")?
+                }
+                "--seconds" => {
+                    seconds = value
+                        .to_string_lossy()
+                        .parse()
+                        .map_err(|_| "invalid --seconds")?
+                }
+                _ => return Err(format!("unknown option {key}").into()),
+            }
+        }
+        let frames = (seconds * f64::from(MIX_RATE)).round();
+        if !(1.0..=f64::from((u32::MAX - 36) / 4)).contains(&frames) {
+            return Err(
+                "--seconds must produce a positive frame count that fits a stereo RIFF file".into(),
+            );
+        }
+        Ok(Self {
+            content: content.ok_or("missing --content-dir")?,
+            out: out.ok_or("missing --out")?,
+            sfx,
+            music_index,
+            frames: frames as usize,
+        })
+    }
+
+    fn run(self) -> AppResult<()> {
+        use tr_app::audio::{AudioClip, AudioMixer, PlayParams, encode_wav_pcm16};
+        use tr_assets::{xnb, xwb};
+
+        let sounds = self.content.join("Sounds");
+        let path = match self.sfx {
+            Some(name) => sounds.join(name),
+            None if sounds.join("Dig_0.xnb").try_exists()? => sounds.join("Dig_0.xnb"),
+            None => sounds.join("Item_1.xnb"),
+        };
+        let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let xnb::Asset::Sound(sound) = xnb::decode(&data)?.asset else {
+            return Err("expected a SoundEffect XNB".into());
+        };
+        let sfx = AudioClip::from_sound_effect(&sound)?;
+        println!(
+            "SFX {} (format tag {}, {}-bit, {} Hz, {} ch, {} frames)",
+            path.display(),
+            sound.format.tag,
+            sound.format.bits_per_sample,
+            sfx.sample_rate,
+            sfx.channels,
+            sfx.frames()
+        );
+
+        let music = {
+            let bytes = fs::read(self.content.join("Wave Bank.xwb"))?;
+            let bank = xwb::decode(&bytes)?;
+            let entry = bank.entries.get(self.music_index).ok_or_else(|| {
+                format!(
+                    "music index {} outside bank of {} entries",
+                    self.music_index,
+                    bank.entries.len()
+                )
+            })?;
+            let clip = decode_track(entry)?;
+            println!(
+                "Music #{} ({:?}, {}-bit, {} Hz, {} ch, {} frames)",
+                self.music_index,
+                entry.format.codec,
+                entry.format.bits_per_sample,
+                clip.sample_rate,
+                clip.channels,
+                clip.frames()
+            );
+            clip
+        };
+        if music.frames() == 0 {
+            return Err("empty music track".into());
+        }
+        let mut mixer = AudioMixer::with_sample_rate(MIX_RATE);
+        let effect = mixer.register_clip(sfx);
+        let track = mixer.register_clip(music);
+        mixer.set_music_volume(0.5);
+        mixer.set_music_track(Some(track), 0.);
+        if !mixer.play_sfx(effect, PlayParams::default()) {
+            return Err("cannot play sound effect".into());
+        }
+        let mut samples = vec![0; self.frames * 2];
+        mixer.mix_frames(&mut samples);
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        if peak == 0 {
+            return Err("silent mix".into());
+        }
+        let wav = encode_wav_pcm16(MIX_RATE, 2, &samples);
+        fs::write(&self.out, &wav)?;
+        println!(
+            "{} frames at {MIX_RATE} Hz stereo PCM16, peak {peak} ({:.1}%), {} bytes -> {}",
+            self.frames,
+            f32::from(peak) / 327.68,
+            wav.len(),
+            self.out.display()
+        );
+        Ok(())
+    }
+}
+
+// XACT stereo MS ADPCM stores both predictors, both deltas, both first
+// samples, then both second samples. Each subsequent byte is one L/R pair.
+// Feed the existing mono decoder two independent streams so each channel
+// retains its own predictor history.
+fn decode_track(entry: &tr_assets::xwb::Entry<'_>) -> AppResult<tr_app::audio::AudioClip> {
+    use tr_app::audio::AudioClip;
+    use tr_assets::xwb::{Codec, Entry, MiniFormat};
+
+    let fmt = entry.format;
+    if fmt.codec != Codec::Adpcm || fmt.channels != 2 {
+        return Ok(AudioClip::from_xwb_entry(entry)?);
+    }
+    let align = fmt.block_align as usize;
+    if align < 14 || align % 2 != 0 || entry.data.len() % align != 0 {
+        return Err("invalid stereo ADPCM block size".into());
+    }
+    let channel = |side: usize| -> Result<AudioClip, String> {
+        let mut mono = Vec::with_capacity(entry.data.len() / 2);
+        for block in entry.data.chunks_exact(align) {
+            mono.push(block[side]);
+            for offset in [2, 6, 10] {
+                let i = offset + 2 * side;
+                mono.extend_from_slice(&block[i..i + 2]);
+            }
+            for pair in block[14..].chunks_exact(2) {
+                mono.push(if side == 0 {
+                    (pair[0] & 0xf0) | (pair[1] >> 4)
+                } else {
+                    (pair[0] << 4) | (pair[1] & 0x0f)
+                });
+            }
+        }
+        AudioClip::from_xwb_entry(&Entry {
+            data: &mono,
+            format: MiniFormat {
+                channels: 1,
+                block_align: fmt.block_align / 2,
+                ..fmt
+            },
+            ..*entry
+        })
+    };
+    let left = channel(0)?;
+    let right = channel(1)?;
+    Ok(AudioClip {
+        sample_rate: fmt.sample_rate,
+        channels: 2,
+        samples: left
+            .samples
+            .into_iter()
+            .zip(right.samples)
+            .flat_map(|(l, r)| [l, r])
+            .collect(),
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match Options::parse(args.into_iter())
-        .map_err(Into::into)
-        .and_then(Options::run)
-    {
+    let result = if args.first().is_some_and(|cmd| cmd == "test-audio") {
+        AudioOptions::parse(args.into_iter().skip(1)).and_then(AudioOptions::run)
+    } else {
+        Options::parse(args.into_iter())
+            .map_err(Into::into)
+            .and_then(Options::run)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("tr-app: {e}");

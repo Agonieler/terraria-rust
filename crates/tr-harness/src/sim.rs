@@ -1,19 +1,27 @@
 //! Checks for simulation inputs and observable state.
 use std::io;
 use tr_core::{
-    BUFF_COUNT, CUR_RELEASE, ITEM_COUNT, NPC_COUNT, PROJECTILE_COUNT, TILE_COUNT, VERSION,
-    WALL_COUNT,
+    BUFF_COUNT, CUR_RELEASE, ITEM_COUNT, IVec2, NPC_COUNT, PROJECTILE_COUNT, TILE_COUNT, TileId,
+    VERSION, Vec2, WALL_COUNT,
 };
 use tr_sim::catalog::GameCatalog;
+use tr_sim::physics::{DefaultTileCollider, MoveInput, PhysicsBody, PhysicsParams, step_body};
+use tr_sim::recipes::VanillaRecipeBook;
+use tr_sim::session::GameSession;
 pub use tr_sim::tiles::TileGrid;
+use tr_sim::tiles::WorldTiles;
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 /// Check a complete local release catalog. Sparse catalogs are valid for the
 /// codec but cannot establish that the exporter visited every ID.
 pub fn verify_catalog(bytes: &[u8]) -> io::Result<String> {
+    checked_catalog(bytes).map(|(_, report)| report)
+}
+
+pub(crate) fn checked_catalog(bytes: &[u8]) -> io::Result<(GameCatalog, String)> {
     let c = GameCatalog::from_bytes(bytes).map_err(|err| invalid(err.to_string()))?;
     let sections = [
         ("tiles", c.tiles.len(), TILE_COUNT),
@@ -104,12 +112,16 @@ pub fn verify_catalog(bytes: &[u8]) -> io::Result<String> {
         moon.life_max,
         bytes.len()
     ));
-    Ok(report)
+    Ok((c, report))
 }
 
 /// Verify the release 329 snapshot against independently observed recipe rows.
 pub fn verify_recipes(bytes: &[u8]) -> io::Result<String> {
-    use tr_sim::recipes::{VanillaRecipeBook, VanillaRecipeFlags as Flags};
+    checked_recipes(bytes).map(|(_, report)| report)
+}
+
+pub(crate) fn checked_recipes(bytes: &[u8]) -> io::Result<(VanillaRecipeBook, String)> {
+    use tr_sim::recipes::VanillaRecipeFlags as Flags;
 
     let book = VanillaRecipeBook::decode_binary(bytes).map_err(invalid)?;
     let groups = book.groups();
@@ -267,7 +279,154 @@ pub fn verify_recipes(bytes: &[u8]) -> io::Result<String> {
         "Custom shimmer results checked\nByte-for-byte identical round-trip ({} bytes)\n",
         bytes.len()
     ));
-    Ok(report)
+    Ok((book, report))
+}
+
+// Check a dry, unobstructed trajectory with an actual collision floor. This
+// keeps terrain, depth, and weather out of the physics reference case.
+pub(crate) fn verify_physics() -> io::Result<f32> {
+    let mut grid = WorldTiles::new(8, 36);
+    for x in 0..8 {
+        grid.set_tile(IVec2::new(x, 32), TileId::MIN);
+    }
+    let mut body = PhysicsBody {
+        position: Vec2::new(48., 0.),
+        ..Default::default()
+    };
+    let params = PhysicsParams::default();
+    let mut speed = 0.0f32;
+    for t in 1..=58 {
+        step_body(
+            &mut body,
+            &grid,
+            &DefaultTileCollider,
+            &params,
+            MoveInput::default(),
+        );
+        speed = (speed + 0.4).min(10.0);
+        if body.velocity.y.to_bits() != speed.to_bits() {
+            return Err(invalid(format!(
+                "free fall tick {t}: expected {speed}, got {}",
+                body.velocity.y
+            )));
+        }
+    }
+    step_body(
+        &mut body,
+        &grid,
+        &DefaultTileCollider,
+        &params,
+        MoveInput::default(),
+    );
+    if !body.on_ground || body.position.y != 470.0 || body.velocity.y != 0.0 {
+        return Err(invalid("expected landing at y=470 on tick 59"));
+    }
+    let mut apex = (0, body.position.y);
+    for t in 1..=60 {
+        let input = MoveInput {
+            jump_pressed: t == 1,
+            jump: true,
+            ..Default::default()
+        };
+        step_body(&mut body, &grid, &DefaultTileCollider, &params, input);
+        if t == 1 && body.velocity.y != -5.01 {
+            return Err(invalid("grounded jump speed differs"));
+        }
+        if body.position.y < apex.1 {
+            apex = (t, body.position.y);
+        }
+    }
+    // 16 steps at -5.01 followed by 12 rising steps at +0.4 acceleration.
+    // Round each position and velocity addition to binary32, starting at 470.
+    if apex != (28, f32::from_bits(0x43b4_75bf)) || !body.on_ground || body.position.y != 470. {
+        return Err(invalid(format!(
+            "unexpected held jump apex {apex:?} or landing at {:?}",
+            body.position
+        )));
+    }
+    Ok(470.0 - apex.1)
+}
+
+fn bits(v: Vec2) -> [u32; 2] {
+    [v.x.to_bits(), v.y.to_bits()]
+}
+
+pub(crate) fn compare_sessions(a: &GameSession, b: &GameSession, tick: u64) -> io::Result<()> {
+    // PartialEq alone treats the two signs of floating-point zero as equal.
+    let fail = |field: &str| invalid(format!("tick {tick}: {field} differs between runs"));
+    if a.tick != tick || b.tick != tick {
+        return Err(invalid(format!(
+            "expected tick {tick}, A={} B={}",
+            a.tick, b.tick
+        )));
+    }
+    let (p, q) = (&a.player.body, &b.player.body);
+    if bits(p.position) != bits(q.position)
+        || bits(p.velocity) != bits(q.velocity)
+        || p.width.to_bits() != q.width.to_bits()
+        || p.height.to_bits() != q.height.to_bits()
+        || p != q
+    {
+        return Err(invalid(format!("tick {tick}: player body A={p:?} B={q:?}")));
+    }
+    if a.player.inventory != b.player.inventory {
+        let slot = a
+            .player
+            .inventory
+            .slots
+            .iter()
+            .zip(&b.player.inventory.slots)
+            .position(|(x, y)| x != y);
+        if let Some(i) = slot {
+            return Err(invalid(format!(
+                "tick {tick}: inventory slot {i} A={:?} B={:?}",
+                a.player.inventory.slots[i], b.player.inventory.slots[i]
+            )));
+        }
+        return Err(fail("inventory"));
+    }
+    if a.player.vitals != b.player.vitals {
+        return Err(invalid(format!(
+            "tick {tick}: vitals A={:?} B={:?}",
+            a.player.vitals, b.player.vitals
+        )));
+    }
+    if a.player != b.player {
+        return Err(fail("buffs or player state"));
+    }
+    for (i, (x, y)) in a
+        .dropped_items
+        .items
+        .iter()
+        .zip(&b.dropped_items.items)
+        .enumerate()
+    {
+        if x != y || bits(x.position) != bits(y.position) || bits(x.velocity) != bits(y.velocity) {
+            return Err(invalid(format!(
+                "tick {tick}: dropped item {i} A={x:?} B={y:?}"
+            )));
+        }
+    }
+    if a.world != b.world {
+        if let Some(i) = a
+            .world
+            .cells()
+            .iter()
+            .zip(b.world.cells())
+            .position(|(x, y)| x != y)
+        {
+            return Err(invalid(format!(
+                "tick {tick}: local tile ({},{}) differs",
+                i % a.world.width(),
+                i / a.world.width()
+            )));
+        }
+        return Err(fail("world dimensions or dirty state"));
+    }
+    if a.npcs.slots != b.npcs.slots || a.projectiles.slots != b.projectiles.slots {
+        return Err(fail("NPCs or projectiles"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

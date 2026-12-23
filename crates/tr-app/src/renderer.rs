@@ -69,6 +69,92 @@ pub struct SceneOverlay {
     pub hud: Option<RenderHud>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Biome {
+    Forest,
+    Snow,
+    Desert,
+    Ocean,
+    Jungle,
+    Corruption,
+    Crimson,
+    Hallow,
+    Mushroom,
+    Underworld,
+}
+
+// Sample a fixed neighborhood so zoom and viewport size cannot change the
+// biome. Favor nearby terrain at borders. Grass and fungal growth carry more
+// weight than their substrates, especially in mushroom caves full of mud.
+fn detect_biome(world: &WorldTiles, center: IVec2, sky: SkyState) -> Biome {
+    let y = center.y as f32 * TILE_SIZE_PX;
+    if sky.underworld_y > 0. && y >= sky.underworld_y {
+        return Biome::Underworld;
+    }
+    let width = world.width() as i32;
+    let coast = 380.min(width / 10);
+    if y < sky.surface_y && (center.x < coast || center.x >= width - coast) {
+        return Biome::Ocean;
+    }
+
+    let area = Rect::new(
+        center.x.saturating_sub(84),
+        center.y.saturating_sub(62),
+        169,
+        125,
+    );
+    let Some(area) = area.intersection(world.bounds()) else {
+        return Biome::Forest;
+    };
+    let mut snow = 0;
+    let mut sand = 0;
+    let mut jungle = 0;
+    let mut mud = 0;
+    let mut corrupt = 0;
+    let mut crimson = 0;
+    let mut hallow = 0;
+    let mut mushroom = 0;
+    for pos in positions(area) {
+        let cell = world.get(pos).unwrap();
+        let Some(id) = cell.active.filter(|_| !cell.actuated) else {
+            continue;
+        };
+        let weight = if pos.x.abs_diff(center.x) <= 32 && pos.y.abs_diff(center.y) <= 32 {
+            3
+        } else {
+            1
+        };
+        match id.get() {
+            147 | 161 => snow += weight,
+            53 | 396 | 397 => sand += weight,
+            59 => mud += weight,
+            60 => jungle += weight,
+            23 | 25 | 112 | 163 | 398 | 400 | 661 => corrupt += weight,
+            199 | 203 | 234 | 200 | 399 | 401 | 662 => crimson += weight,
+            109 | 116 | 117 | 164 | 402 | 403 => hallow += weight,
+            70 => mushroom += weight,
+            _ => {}
+        }
+    }
+
+    // Use a small floor for isolated player-placed blocks. Scale it down
+    // for partial snapshots and tiny worlds.
+    let threshold = (area.width * area.height / 16).clamp(1, 600);
+    [
+        (Biome::Snow, snow),
+        (Biome::Desert, sand),
+        (Biome::Jungle, jungle * 8 + mud / 3),
+        (Biome::Corruption, corrupt * 4),
+        (Biome::Crimson, crimson * 4),
+        (Biome::Hallow, hallow * 4),
+        (Biome::Mushroom, mushroom * 12),
+    ]
+    .into_iter()
+    .filter(|&(_, count)| count >= threshold)
+    .max_by_key(|&(_, count)| count)
+    .map_or(Biome::Forest, |(biome, _)| biome)
+}
+
 struct WorldEmitter;
 
 impl LightEmitter for WorldEmitter {
@@ -233,10 +319,120 @@ fn optional(result: Result<&RgbaImage>) -> Result<Option<&RgbaImage>> {
     }
 }
 
-fn liquid_color(kind: LiquidKind) -> Color {
+// Recolor only a sprite-sized crop. The shared atlas stays unmodified and
+// the usual blitter still handles alpha, clipping, slopes and vertex light.
+fn blit_recolored(
+    image: &mut RgbaImage,
+    texture: &RgbaImage,
+    src: Rect,
+    dest: Rect,
+    sprite: Sprite,
+    recolor: impl Fn([u8; 3]) -> [u8; 3],
+) {
+    let Some(crop) = texture.bounds().intersection(src) else {
+        return;
+    };
+    let mut frame = RgbaImage::new(src.width, src.height);
+    for y in crop.y..crop.bottom() as i32 {
+        let start = (y as usize * texture.width as usize + crop.x as usize) * 4;
+        let offset = ((y - src.y) as usize * src.width as usize + (crop.x - src.x) as usize) * 4;
+        let row = &texture.pixels[start..start + crop.width as usize * 4];
+        for (pixel, out) in row
+            .chunks_exact(4)
+            .zip(frame.pixels[offset..].chunks_exact_mut(4))
+        {
+            out[..3].copy_from_slice(&recolor([pixel[0], pixel[1], pixel[2]]));
+            out[3] = pixel[3];
+        }
+    }
+    image.blit_sprite_tinted(&frame, frame.bounds(), dest, sprite);
+}
+
+fn paint_texel(rgb: [u8; 3], paint: u8) -> [u8; 3] {
+    // Red through pink, with deep variants in the same order at 13..=24.
+    const HUES: [[u8; 3]; 12] = [
+        [255, 0, 0],
+        [255, 127, 0],
+        [255, 255, 0],
+        [127, 255, 0],
+        [0, 255, 0],
+        [0, 255, 127],
+        [0, 255, 255],
+        [0, 127, 255],
+        [0, 0, 255],
+        [127, 0, 255],
+        [255, 0, 255],
+        [255, 0, 127],
+    ];
+    let [r, g, b] = rgb;
+    let value = r.max(g).max(b);
+    let pigment = match paint {
+        1..=24 => HUES[usize::from((paint - 1) % 12)],
+        25 => [75; 3],                                 // Black
+        26 => [255; 3],                                // White
+        27 => [175; 3],                                // Gray
+        28 => [175, 105, 60],                          // Brown
+        29 => return [value / 16; 3],                  // Shadow
+        30 => return rgb.map(|channel| 255 - channel), // Negative
+        _ => return rgb,
+    };
+    // Ordinary paints retain some neutral highlights. Deep paints replace
+    // the entire hue, even on a nearly gray source.
+    let base = if paint <= 12 { r.min(g).min(b) / 2 } else { 0 };
+    pigment.map(|c| base + ((u16::from(value - base) * u16::from(c) + 127) / 255) as u8)
+}
+
+fn blit_painted(
+    image: &mut RgbaImage,
+    texture: &RgbaImage,
+    src: Rect,
+    dest: Rect,
+    sprite: Sprite,
+    paint: u8,
+) {
+    if (1..=30).contains(&paint) {
+        blit_recolored(image, texture, src, dest, sprite, |rgb| {
+            paint_texel(rgb, paint)
+        });
+    } else {
+        image.blit_sprite_tinted(texture, src, dest, sprite);
+    }
+}
+
+fn water_texel([r, _, b]: [u8; 3], water: Color) -> [u8; 3] {
+    // Liquid_0 has a blue body (9, 61, 191). Remap the body and preserve
+    // the three lighter crest shades and their original pixel coverage.
+    let highlight = u16::from(r.saturating_sub(9));
+    [water.r, water.g, water.b].map(|c| {
+        let lit = c + ((u16::from(255 - c) * highlight) / 246) as u8;
+        lit.saturating_add(b.saturating_sub(191) / 3)
+    })
+}
+
+fn water_color(biome: Biome, underground: bool) -> Color {
+    let [r, g, b] = match biome {
+        Biome::Forest => [9, 61, 191],
+        Biome::Snow => [103, 182, 235],
+        Biome::Desert => [44, 169, 158],
+        Biome::Ocean => [14, 107, 203],
+        Biome::Jungle => [12, 151, 115],
+        Biome::Corruption => [76, 39, 149],
+        Biome::Crimson => [166, 25, 47],
+        Biome::Hallow => [203, 73, 178],
+        Biome::Mushroom => [52, 77, 214],
+        Biome::Underworld => [49, 64, 123],
+    };
+    if underground {
+        Color::rgba(r - r / 4, g - g / 4, b - b / 8, 148)
+    } else {
+        Color::rgba(r, g, b, 148)
+    }
+}
+
+fn liquid_color(kind: LiquidKind, water: Color) -> Color {
     match kind {
         LiquidKind::None => Color::TRANSPARENT,
-        LiquidKind::Water => Color::rgba(46, 118, 236, 148),
+        LiquidKind::Water => water,
         LiquidKind::Lava => Color::rgba(255, 86, 20, 226),
         LiquidKind::Honey => Color::rgba(255, 176, 32, 198),
         LiquidKind::Shimmer => Color::rgba(208, 138, 255, 188),
@@ -301,6 +497,7 @@ fn draw_liquid(
     patch: LiquidPatch,
     mut light: [[f32; 3]; 4],
     phase: i32,
+    water: Color,
 ) -> Result<()> {
     let LiquidPatch {
         kind,
@@ -331,7 +528,7 @@ fn draw_liquid(
             light[i][channel] = bottom + (light[i][channel] - bottom) * fraction;
         }
     }
-    let color = liquid_color(kind);
+    let color = liquid_color(kind, water);
     let Some(texture) = optional(cache.liquid(id))? else {
         static WHITE: std::sync::LazyLock<RgbaImage> = std::sync::LazyLock::new(|| RgbaImage {
             width: 1,
@@ -371,16 +568,18 @@ fn draw_liquid(
     } else {
         Rect::new(x, 8, 16, 8)
     };
-    image.blit_sprite_tinted(
-        texture,
-        src,
-        liquid,
-        Sprite {
-            light,
-            tint,
-            ..Default::default()
-        },
-    );
+    let sprite = Sprite {
+        light,
+        tint,
+        ..Default::default()
+    };
+    if kind == LiquidKind::Water && color != water_color(Biome::Forest, false) {
+        blit_recolored(image, texture, src, liquid, sprite, |rgb| {
+            water_texel(rgb, color)
+        });
+    } else {
+        image.blit_sprite_tinted(texture, src, liquid, sprite);
+    }
     if shimmer && surface && texture.height >= 52 {
         image.blit_sprite_tinted(
             texture,
@@ -411,12 +610,61 @@ fn paint_backdrop(image: &mut RgbaImage, camera: &Camera2D, sky: SkyState) {
     }
 }
 
+// Release 329 surface layers, back to front. Each tuple gives the sheet,
+// top edge as a fraction of viewport height, and camera scroll fraction.
+// Offsets include transparent margins (notably the chasms and oasis).
+fn surface_layers(biome: Biome) -> &'static [(u16, f32, f32)] {
+    match biome {
+        Biome::Forest => &[
+            (93, 0.24, 0.07),
+            (7, 0.33, 0.12),
+            (8, 0.43, 0.18),
+            (55, 0.50, 0.27),
+        ],
+        Biome::Snow => &[
+            (98, 0.17, 0.06),
+            (101, 0.23, 0.10),
+            (37, 0.43, 0.18),
+            (39, 0.52, 0.26),
+        ],
+        Biome::Desert => &[(306, 0.16, 0.06), (207, 0.23, 0.12), (303, 0.15, 0.23)],
+        Biome::Ocean => &[(283, -0.18, 0.05), (340, 0.28, 0.12)],
+        Biome::Jungle => &[
+            (90, 0.19, 0.06),
+            (91, 0.26, 0.11),
+            (238, 0.36, 0.17),
+            (239, 0.48, 0.25),
+        ],
+        Biome::Corruption => &[
+            (41, 0.15, 0.06),
+            (324, 0.09, 0.11),
+            (323, 0.16, 0.17),
+            (322, 0.32, 0.25),
+        ],
+        Biome::Crimson => &[
+            (255, 0.12, 0.06),
+            (174, 0.10, 0.10),
+            (256, 0.27, 0.17),
+            (107, 0.44, 0.25),
+        ],
+        Biome::Hallow => &[
+            (18, 0.11, 0.04),
+            (261, 0.28, 0.10),
+            (262, 0.41, 0.17),
+            (104, 0.53, 0.25),
+        ],
+        Biome::Mushroom => &[(46, 0.21, 0.07), (47, 0.31, 0.14), (48, 0.42, 0.24)],
+        Biome::Underworld => &[],
+    }
+}
+
 fn draw_sky(
     image: &mut RgbaImage,
     camera: &Camera2D,
     header: &WorldHeader,
     sky: SkyState,
     cache: &mut TextureCache,
+    biome: Biome,
 ) -> Result<()> {
     let width = image.width as f32;
     let height = image.height as f32;
@@ -491,33 +739,55 @@ fn draw_sky(
         );
     }
 
-    // Anchor the horizon to the spawn elevation, independent of local
-    // hill heights. Round the repeat period once to avoid vertical seams.
-    for (id, horizon, scroll) in [
-        (93, 0.24, 0.07),
-        (7, 0.33, 0.12),
-        (8, 0.43, 0.18),
-        (55, 0.50, 0.27),
-    ] {
+    // Keep the horizon in view even on a coast far below spawn. Round the
+    // repeat period once so adjacent copies always share a pixel edge.
+    let altitude = altitude.clamp(-height * 0.65, height * 0.65);
+    for &(id, horizon, scroll) in surface_layers(biome) {
         let Some(layer) = optional(cache.background(id))? else {
             continue;
         };
-        let w = (layer.width as f32 * scale).round().max(1.) as i32;
-        let h = (layer.height as f32 * scale).round().max(1.) as u32;
-        let mut x = -((camera.position.x * scroll).round() as i32).rem_euclid(w);
+        // The oasis is a 2x2 atlas of 1024x600 frames. Only the pool ripples.
+        let mut src = layer.bounds();
+        if id == 303 {
+            let frame = (header.time / 8.) as i32 & 3;
+            src.width /= 2;
+            src.height /= 2;
+            src.x = frame % 2 * src.width as i32;
+            src.y = frame / 2 * src.height as i32;
+        }
+        let w = (src.width as f32 * scale).round().max(1.) as i32;
+        let h = (src.height as f32 * scale).round().max(1.) as u32;
         let y = screen_i32(height * horizon + altitude * scroll);
         let sprite = Sprite {
             tint,
             ..Default::default()
         };
+        // The rainbow is a single arch behind the hills, with transparent ends.
+        if id == 18 {
+            let x = screen_i32(
+                (width - w as f32) * 0.5 - (camera.position.x * scroll).rem_euclid(width * 0.5)
+                    + width * 0.25,
+            );
+            image.blit_sprite_tinted(
+                layer,
+                src,
+                Rect::new(x, y, w as u32, h),
+                Sprite {
+                    tint: Color { a: 160, ..tint },
+                    ..sprite
+                },
+            );
+            continue;
+        }
+        let mut x = -((camera.position.x * scroll).round() as i32).rem_euclid(w);
         while x < image.width as i32 {
             let dest = Rect::new(x, y, w as u32, h);
-            image.blit_sprite_tinted(layer, layer.bounds(), dest, sprite);
+            image.blit_sprite_tinted(layer, src, dest, sprite);
             if dest.bottom() < i64::from(image.height) {
                 let bottom = dest.bottom() as i32;
                 let tail = Rect::new(x, bottom, w as u32, (image.height as i32 - bottom) as u32);
-                let src = Rect::new(0, layer.height as i32 - 1, layer.width, 1);
-                image.blit_sprite_tinted(layer, src, tail, sprite);
+                let last = Rect::new(src.x, src.bottom() as i32 - 1, src.width, 1);
+                image.blit_sprite_tinted(layer, last, tail, sprite);
             }
             x += w;
         }
@@ -525,24 +795,67 @@ fn draw_sky(
     Ok(())
 }
 
-// Sheets 1 and 4 are single-row transition strips. Sheets 2 and 3
-// repeat in both axes. Align each 16px patch to the same light vertices
-// as the terrain above it, including at fractional camera zooms.
-fn depth_frame(sky: SkyState, pos: IVec2) -> Option<(u16, i32)> {
-    let surface = (sky.surface_y / TILE_SIZE_PX) as i32;
-    let rock = (sky.rock_y / TILE_SIZE_PX) as i32;
-    let hell = (sky.underworld_y / TILE_SIZE_PX) as i32;
-    let y = pos.y;
-    if y < surface {
-        None
-    } else if y >= hell {
-        Some((5, y - hell))
-    } else if y >= rock {
-        Some(if y == rock { (4, 0) } else { (3, y - rock - 1) })
-    } else if y == surface {
-        Some((1, 0))
-    } else {
-        Some((2, y - surface - 1))
+// Top edge, underground fill, optional rock transition, cavern fill.
+// Transition strips are 16 pixels tall. The fills repeat every six rows.
+// The infected and crystal sets have no dedicated rock transition.
+fn depth_sheets(biome: Biome, header: &WorldHeader) -> [u16; 4] {
+    match biome {
+        Biome::Snow => match header.ice_background {
+            1 => [160, 33, 161, 117],
+            2 => [162, 118, 163, 119],
+            3 => [164, 165, 166, 167],
+            _ => [40, 33, 34, 32],
+        },
+        Biome::Jungle if header.jungle_background == 1 => [153, 154, 155, 156],
+        Biome::Jungle => [146, 147, 148, 149],
+        Biome::Desert => [290, 291, 0, 291],
+        Biome::Mushroom => [62, 63, 64, 65],
+        Biome::Corruption => [1, 193, 0, 196],
+        Biome::Crimson => [1, 188, 0, 191],
+        Biome::Hallow => [1, 197, 0, 199],
+        Biome::Forest | Biome::Ocean | Biome::Underworld => [1, 2, 4, 3],
+    }
+}
+
+struct DepthLayers {
+    sheets: [u16; 4],
+    underworld: u16,
+    frame: i32,
+}
+
+impl DepthLayers {
+    fn new(biome: Biome, header: &WorldHeader) -> Self {
+        Self {
+            sheets: depth_sheets(biome, header),
+            underworld: match header.underworld_background {
+                1..=3 => 124 + header.underworld_background as u16,
+                _ => 5,
+            },
+            frame: ((header.time / 8.) as i32).rem_euclid(3),
+        }
+    }
+
+    fn at(&self, sky: SkyState, y: i32) -> Option<(u16, i32)> {
+        let surface = (sky.surface_y / TILE_SIZE_PX) as i32;
+        let rock = (sky.rock_y / TILE_SIZE_PX) as i32;
+        let hell = (sky.underworld_y / TILE_SIZE_PX) as i32;
+        let [top, dirt, transition, stone] = self.sheets;
+        if y < surface {
+            None
+        } else if y >= hell {
+            // Lava-veined sheets contain three stacked 96px frames.
+            Some((self.underworld, self.frame * 6 + (y - hell) % 6))
+        } else if y == surface {
+            Some((top, 0))
+        } else if y < rock || dirt == stone {
+            Some((dirt, y - surface - 1))
+        } else if transition == 0 {
+            Some((stone, y - rock))
+        } else if y == rock {
+            Some((transition, 0))
+        } else {
+            Some((stone, y - rock - 1))
+        }
     }
 }
 
@@ -553,9 +866,10 @@ fn draw_backgrounds(
     sky: SkyState,
     lights: &LightGrid,
     visible: Rect,
+    layers: DepthLayers,
 ) -> Result<()> {
     for pos in positions(visible) {
-        let Some((id, row)) = depth_frame(sky, pos) else {
+        let Some((id, row)) = layers.at(sky, pos.y) else {
             continue;
         };
         let dest = destination(camera, pos, 0.);
@@ -568,7 +882,7 @@ fn draw_backgrounds(
         let sx = pos.x.rem_euclid((tex.width / 16).max(1) as i32) * 16;
         let sy = row.rem_euclid((tex.height / 16).max(1) as i32) * 16;
         let mut light = corners(lights, pos, false);
-        if id == 5 {
+        if id == layers.underworld {
             for c in &mut light {
                 for (channel, min) in c.iter_mut().zip([0.75, 0.45, 0.3]) {
                     *channel = channel.max(min);
@@ -866,7 +1180,14 @@ fn draw_tile(
     if id == 314 {
         let mut draw_piece = |piece: Frame| -> Result<()> {
             if let Some(dest) = piece.destination(camera, pos) {
-                image.blit_sprite_tinted(cache.tile(tile)?, piece.src, dest, sprite);
+                blit_painted(
+                    image,
+                    cache.tile(tile)?,
+                    piece.src,
+                    dest,
+                    sprite,
+                    cell.tile_paint,
+                );
             }
             Ok(())
         };
@@ -888,7 +1209,14 @@ fn draw_tile(
     if (leaves.is_none() || id == 323)
         && let Some(dest) = frame.destination(camera, pos)
     {
-        image.blit_sprite_tinted(cache.tile(tile)?, frame.src, dest, sprite);
+        blit_painted(
+            image,
+            cache.tile(tile)?,
+            frame.src,
+            dest,
+            sprite,
+            cell.tile_paint,
+        );
     }
     if let Some((kind, leaf)) = leaves
         && let Some(dest) = leaf.destination(camera, pos)
@@ -898,7 +1226,7 @@ fn draw_tile(
             Foliage::Branch(style) => cache.tree_branches(style),
         };
         if let Some(texture) = optional(texture)? {
-            image.blit_sprite_tinted(texture, leaf.src, dest, sprite);
+            blit_painted(image, texture, leaf.src, dest, sprite, cell.tile_paint);
         }
     }
     Ok(())
@@ -978,14 +1306,27 @@ pub fn render_world(
     let Some(bounds) = camera.visible_tile_bounds(44).intersection(world.bounds()) else {
         return Ok(image);
     };
+    let center = IVec2::new(
+        (camera.position.x / TILE_SIZE_PX).floor() as i32,
+        (camera.position.y / TILE_SIZE_PX).floor() as i32,
+    );
+    let biome = detect_biome(world, center, sky);
     let mut lights = lighting(world, bounds, sky);
     expose_preview(world, &mut lights);
     if camera.screen_to_world(Vec2::ZERO).y < sky.surface_y {
-        draw_sky(&mut image, &camera, header, sky, cache)?;
+        draw_sky(&mut image, &camera, header, sky, cache, biome)?;
     }
     let visible = camera.visible_tile_bounds(0).intersection(world.bounds());
     if let Some(rect) = visible {
-        draw_backgrounds(&mut image, &camera, cache, sky, &lights, rect)?;
+        draw_backgrounds(
+            &mut image,
+            &camera,
+            cache,
+            sky,
+            &lights,
+            rect,
+            DepthLayers::new(biome, header),
+        )?;
     }
     if let Some(walls) = camera.visible_tile_bounds(1).intersection(world.bounds()) {
         for pos in positions(walls) {
@@ -1002,10 +1343,19 @@ pub fn render_world(
                 ..Default::default()
             };
             let (x, y) = vanilla_wall_frame(world, pos);
-            image.blit_sprite_tinted(texture, Rect::new(x.into(), y.into(), 32, 32), dest, sprite);
+            blit_painted(
+                &mut image,
+                texture,
+                Rect::new(x.into(), y.into(), 32, 32),
+                dest,
+                sprite,
+                cell.wall_paint,
+            );
         }
     }
     if let Some(rect) = visible {
+        let surface_water = water_color(biome, false);
+        let deep_water = water_color(biome, true);
         for pos in positions(rect) {
             let Some(patch) = liquid_patch(world, pos) else {
                 continue;
@@ -1018,6 +1368,11 @@ pub fn render_world(
                 patch,
                 corners(&lights, pos, false),
                 phase,
+                if pos.y as f32 * TILE_SIZE_PX >= sky.surface_y {
+                    deep_water
+                } else {
+                    surface_water
+                },
             )?;
         }
     }
@@ -1233,6 +1588,151 @@ mod tests {
     use tr_sim::lighting::{LAVA_LIGHT, TORCH_LIGHT};
 
     #[test]
+    fn nearby_tiles_select_the_visual_biome() {
+        let sky = SkyState {
+            surface_y: 40. * TILE_SIZE_PX,
+            underworld_y: 60. * TILE_SIZE_PX,
+            ..Default::default()
+        };
+        let center = IVec2::new(32, 32);
+        for (biome, ids) in [
+            (Biome::Forest, &[0, 1, 2][..]),
+            (Biome::Snow, &[147, 161]),
+            (Biome::Desert, &[53, 396, 397]),
+            (Biome::Jungle, &[59, 60]),
+            (Biome::Corruption, &[23, 25, 112]),
+            (Biome::Crimson, &[199, 203, 234]),
+            (Biome::Hallow, &[109, 116, 117]),
+            (Biome::Mushroom, &[70]),
+        ] {
+            for &id in ids {
+                let mut world = WorldTiles::new(64, 64);
+                for pos in positions(Rect::new(16, 34, 32, 16)) {
+                    world.set_tile(pos, TileId::new(id).unwrap());
+                }
+                assert_eq!(detect_biome(&world, center, sky), biome, "tile {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn coasts_depth_and_mushroom_grass_override_substrate() {
+        let sky = SkyState {
+            surface_y: 40. * TILE_SIZE_PX,
+            underworld_y: 100. * TILE_SIZE_PX,
+            ..Default::default()
+        };
+        let mut world = WorldTiles::new(256, 128);
+        for pos in positions(Rect::new(0, 36, 256, 80)) {
+            let id = if pos.x < 48 {
+                53
+            } else if pos.y % 8 == 0 {
+                70
+            } else {
+                59
+            };
+            world.set_tile(pos, TileId::new(id).unwrap());
+        }
+        let biome = |x, y| detect_biome(&world, IVec2::new(x, y), sky);
+        assert_eq!(biome(1, 32), Biome::Ocean);
+        assert_eq!(biome(255, 32), Biome::Ocean);
+        assert_eq!(biome(1, 50), Biome::Desert);
+        assert_eq!(biome(128, 70), Biome::Mushroom);
+        assert_eq!(biome(1, 100), Biome::Underworld);
+    }
+
+    #[test]
+    fn depth_strips_do_not_repeat_as_fills() {
+        let header = WorldHeader {
+            height: 300,
+            surface: 20.,
+            rock_layer: 40.,
+            ice_background: 2,
+            underworld_background: 2,
+            time: 8.,
+            ..Default::default()
+        };
+        let sky = sky_state(&header);
+        let snow = DepthLayers::new(Biome::Snow, &header);
+        assert_eq!(snow.at(sky, 19), None);
+        assert_eq!(snow.at(sky, 20), Some((162, 0)));
+        assert_eq!(snow.at(sky, 21), Some((118, 0)));
+        assert_eq!(snow.at(sky, 40), Some((163, 0)));
+        assert_eq!(snow.at(sky, 41), Some((119, 0)));
+        assert_eq!(snow.at(sky, 100), Some((126, 6)));
+        assert_eq!(snow.at(sky, 106), Some((126, 6)));
+        let desert = DepthLayers::new(Biome::Desert, &header);
+        assert_eq!(desert.at(sky, 40), Some((291, 19)));
+        let crimson = DepthLayers::new(Biome::Crimson, &header);
+        assert_eq!(crimson.at(sky, 40), Some((191, 0)));
+    }
+
+    #[test]
+    fn biome_water_preserves_crest_contrast_and_deepens_underground() {
+        let mut colors = Vec::new();
+        for biome in [
+            Biome::Forest,
+            Biome::Snow,
+            Biome::Desert,
+            Biome::Ocean,
+            Biome::Jungle,
+            Biome::Corruption,
+            Biome::Crimson,
+            Biome::Hallow,
+            Biome::Mushroom,
+            Biome::Underworld,
+        ] {
+            let color = water_color(biome, false);
+            assert!(!colors.contains(&color));
+            colors.push(color);
+            let deep = water_color(biome, true);
+            assert!(deep.g < color.g && deep.b < color.b);
+            assert_eq!(deep.a, color.a);
+            let body = water_texel([9, 61, 191], color);
+            assert_eq!(body, [color.r, color.g, color.b]);
+            let crest = water_texel([147, 177, 253], color);
+            assert!(crest.into_iter().zip(body).all(|(hi, lo)| hi > lo));
+            assert_eq!(
+                liquid_color(LiquidKind::Lava, deep),
+                liquid_color(LiquidKind::Lava, color)
+            );
+        }
+    }
+
+    #[test]
+    fn paint_palette_and_special_effects() {
+        let source = [220, 100, 40];
+        assert_eq!(paint_texel(source, 0), source);
+        assert_eq!(paint_texel(source, 255), source);
+        assert_eq!(paint_texel(source, 1), [220, 20, 20]);
+        assert_eq!(paint_texel(source, 13), [220, 0, 0]);
+        assert_eq!(paint_texel(source, 17), [0, 220, 0]);
+        assert_eq!(paint_texel(source, 21), [0, 0, 220]);
+        assert_eq!(paint_texel([255; 3], 24), [255, 0, 127]);
+        assert_eq!(paint_texel([255; 3], 25), [75; 3]);
+        assert_eq!(paint_texel(source, 26), [220; 3]);
+        assert_eq!(paint_texel([255; 3], 27), [175; 3]);
+        assert_eq!(paint_texel([255; 3], 28), [175, 105, 60]);
+        assert_eq!(paint_texel(source, 29), [13; 3]);
+        assert_eq!(paint_texel(source, 30), [35, 155, 215]);
+    }
+
+    #[test]
+    fn paint_precedes_wall_tint_and_preserves_sprite_coverage() {
+        let mut atlas = RgbaImage::new(3, 1);
+        atlas.blend_pixel(1, 0, Color::rgba(0, 255, 255, 128));
+        let mut out = RgbaImage::new(2, 1);
+        let dest = out.bounds();
+        let sprite = Sprite {
+            tint: Color::rgb(190, 190, 190),
+            ..Default::default()
+        };
+        blit_painted(&mut out, &atlas, Rect::new(1, 0, 2, 1), dest, sprite, 30);
+        assert_eq!(out.pixels, [190, 0, 0, 128, 0, 0, 0, 0]);
+        assert_eq!(&atlas.pixels[4..8], &[0, 255, 255, 128]);
+    }
+
+    #[test]
     fn sky_clock_emitters_and_blocking() {
         let header = WorldHeader {
             daytime: true,
@@ -1323,7 +1823,7 @@ mod tests {
         // Because water is translucent, its lit color still depends on the
         // different sky backgrounds behind it.
         assert_ne!(day_wet.pixels[mid..mid + 4], night_wet.pixels[mid..mid + 4]);
-        let raw = liquid_color(LiquidKind::Water).to_rgba8();
+        let raw = water_color(Biome::Forest, false).to_rgba8();
         assert_ne!(day_wet.pixels[mid..mid + 4], raw);
 
         world.set_liquid(IVec2::new(0, 0), LiquidKind::Water, 255);

@@ -16,6 +16,11 @@ enum Sheet {
     Liquid(u16),
     Sun,
     Cloud(u16),
+    Npc(u16),
+    Item(u16),
+    Projectile(u16),
+    PlayerPart(u8, u8),
+    PlayerHair(u16),
 }
 
 impl Sheet {
@@ -27,6 +32,11 @@ impl Sheet {
             Self::Liquid(id) => format!("Liquid_{id}.xnb"),
             Self::Sun => "Sun.xnb".into(),
             Self::Cloud(id) => format!("Cloud_{id}.xnb"),
+            Self::Npc(id) => format!("NPC_{id}.xnb"),
+            Self::Item(id) => format!("Item_{id}.xnb"),
+            Self::Projectile(id) => format!("Projectile_{id}.xnb"),
+            Self::PlayerPart(skin, part) => format!("Player_{skin}_{part}.xnb"),
+            Self::PlayerHair(style) => format!("Player_Hair_{style}.xnb"),
         }
     }
 }
@@ -36,6 +46,8 @@ pub struct TextureCache {
     tiles: HashMap<TileId, RgbaImage>,
     walls: HashMap<WallId, RgbaImage>,
     scenery: HashMap<Sheet, Option<RgbaImage>>,
+    ui: HashMap<String, RgbaImage>,
+    digits: Option<HashMap<char, RgbaImage>>,
 }
 
 impl TextureCache {
@@ -45,6 +57,8 @@ impl TextureCache {
             tiles: HashMap::new(),
             walls: HashMap::new(),
             scenery: HashMap::new(),
+            ui: HashMap::new(),
+            digits: None,
         }
     }
 
@@ -118,6 +132,86 @@ impl TextureCache {
 
     pub fn cloud(&mut self, id: u16) -> Result<&RgbaImage> {
         self.scenery(Sheet::Cloud(id))
+    }
+
+    pub fn npc(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Npc(id))
+    }
+
+    pub fn item(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Item(id))
+    }
+
+    pub fn projectile(&mut self, id: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::Projectile(id))
+    }
+
+    pub fn player_part(&mut self, skin_variant: u8, part: u8) -> Result<&RgbaImage> {
+        self.scenery(Sheet::PlayerPart(skin_variant, part))
+    }
+
+    pub fn player_hair(&mut self, style: u16) -> Result<&RgbaImage> {
+        self.scenery(Sheet::PlayerHair(style))
+    }
+
+    /// A single image name without the directory or XNB extension.
+    pub fn ui(&mut self, name: &str) -> Result<&RgbaImage> {
+        if !self.ui.contains_key(name) {
+            if name.is_empty() || name.contains(['/', '\\', ':']) {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid UI image name"));
+            }
+            let texture = load(&self.images.join(format!("{name}.xnb")))?;
+            self.ui.insert(name.to_owned(), texture);
+        }
+        Ok(&self.ui[name])
+    }
+
+    // Keep just the ten glyphs used for hotkeys and stacks. Item_Stack has
+    // 159 pages in release 329. Image-only content packs can omit the font.
+    pub(crate) fn stack_digits(&mut self) -> Result<&HashMap<char, RgbaImage>> {
+        if self.digits.is_none() {
+            let path = self.images.with_file_name("Fonts").join("Item_Stack.xnb");
+            let mut digits = HashMap::new();
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let asset = xnb::decode(&bytes).map_err(Error::other)?.asset;
+                    let Asset::Font(font) = asset else {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "expected Item_Stack font",
+                        ));
+                    };
+                    for page in font.pages {
+                        for (ch, rect) in page.chars.into_iter().zip(page.glyphs) {
+                            if ch.is_ascii_digit() {
+                                let mut glyph = RgbaImage::new(rect.width, rect.height);
+                                for y in 0..rect.height {
+                                    for x in 0..rect.width {
+                                        let i = (rect.y as u32 + y) * page.texture.width
+                                            + rect.x as u32
+                                            + x;
+                                        let a = page.texture.mips[0][i as usize].a;
+                                        glyph.blend_pixel(
+                                            x as i32,
+                                            y as i32,
+                                            tr_core::Color::rgba(255, 255, 255, a),
+                                        );
+                                    }
+                                }
+                                digits.insert(ch, glyph);
+                            }
+                        }
+                        if digits.len() == 10 {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.digits = Some(digits);
+        }
+        Ok(self.digits.as_ref().unwrap())
     }
 
     /// Unique decoded tile and wall sheets, respectively.

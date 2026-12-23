@@ -1,0 +1,8 @@
+# Android packaging build outputs and local machine files
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+app/src/main/jniLibs/*/*.so
+app/src/main/jniLibs/*/*.so.debug
