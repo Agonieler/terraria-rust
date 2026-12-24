@@ -4,6 +4,58 @@
 //! Call [`Settings::validate`] (or [`Settings::sanitized`] for a corrected copy)
 //! before applying values to the shell or touch layout.
 
+use tr_core::Color;
+
+pub const MIN_UI_SCALE: f32 = 0.75;
+pub const MAX_UI_SCALE: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Interface,
+    Video,
+    Volume,
+    Cursor,
+    Controls,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Interface,
+        Self::Video,
+        Self::Volume,
+        Self::Cursor,
+        Self::Controls,
+    ];
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        Self::ALL[(self as usize + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ResourceBarStyle {
+    #[default]
+    Classic,
+    Fancy,
+    Bars,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LightingMode {
+    #[default]
+    Color,
+    White,
+    Retro,
+    Trippy,
+}
+
 /// Smallest accepted logical resolution width.
 pub const MIN_RESOLUTION_WIDTH: u32 = 320;
 /// Smallest accepted logical resolution height.
@@ -144,12 +196,28 @@ impl Default for AudioSettings {
 }
 
 impl AudioSettings {
+    pub fn set_master_volume(&mut self, value: f32) {
+        self.master_volume = clamp_unit(value, 1.0);
+    }
+
+    pub fn set_music_volume(&mut self, value: f32) {
+        self.music_volume = clamp_unit(value, 0.8);
+    }
+
+    pub fn set_sound_volume(&mut self, value: f32) {
+        self.sound_volume = clamp_unit(value, 0.8);
+    }
+
+    pub fn set_ambient_volume(&mut self, value: f32) {
+        self.ambient_volume = clamp_unit(value, 0.7);
+    }
+
     /// Clamp all volumes into `0..=1`.
     pub fn sanitize(&mut self) {
-        self.master_volume = clamp_unit(self.master_volume, 1.0);
-        self.music_volume = clamp_unit(self.music_volume, 0.8);
-        self.sound_volume = clamp_unit(self.sound_volume, 0.8);
-        self.ambient_volume = clamp_unit(self.ambient_volume, 0.7);
+        self.set_master_volume(self.master_volume);
+        self.set_music_volume(self.music_volume);
+        self.set_sound_volume(self.sound_volume);
+        self.set_ambient_volume(self.ambient_volume);
     }
 }
 
@@ -196,6 +264,19 @@ impl ControlsSettings {
 /// Complete application settings snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub autosave: bool,
+    pub autopause: bool,
+    pub map_enabled: bool,
+    pub placement_preview: bool,
+    pub smart_cursor_toggle: bool,
+    pub resource_bar_style: ResourceBarStyle,
+    pub ui_scale: f32,
+    pub parallax_percent: u8,
+    pub lighting_mode: LightingMode,
+    pub backgrounds_enabled: bool,
+    pub frame_skip: bool,
+    pub cursor_color: Color,
+    pub cursor_border_color: Color,
     /// Graphics and window options.
     pub graphics: GraphicsSettings,
     /// Audio volume options.
@@ -213,6 +294,19 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            autosave: true,
+            autopause: false,
+            map_enabled: true,
+            placement_preview: true,
+            smart_cursor_toggle: true,
+            resource_bar_style: ResourceBarStyle::default(),
+            ui_scale: 1.0,
+            parallax_percent: 60,
+            lighting_mode: LightingMode::default(),
+            backgrounds_enabled: true,
+            frame_skip: true,
+            cursor_color: Color::WHITE,
+            cursor_border_color: Color::BLACK,
             graphics: GraphicsSettings::default(),
             audio: AudioSettings::default(),
             controls: ControlsSettings::default(),
@@ -231,6 +325,8 @@ impl Settings {
 
     /// Clamp and normalize every setting in place.
     pub fn validate(&mut self) {
+        self.set_ui_scale(self.ui_scale);
+        self.set_parallax_percent(self.parallax_percent);
         self.graphics.sanitize();
         self.audio.sanitize();
         self.controls.sanitize();
@@ -243,6 +339,40 @@ impl Settings {
         let mut copy = self.clone();
         copy.validate();
         copy
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = clamp_finite(scale, MIN_UI_SCALE, MAX_UI_SCALE, 1.0);
+    }
+
+    pub fn set_parallax_percent(&mut self, percent: u8) {
+        self.parallax_percent = percent.min(100);
+    }
+
+    pub fn cycle_resource_bar_style(&mut self) -> ResourceBarStyle {
+        use ResourceBarStyle::*;
+        self.resource_bar_style = match self.resource_bar_style {
+            Classic => Fancy,
+            Fancy => Bars,
+            Bars => Classic,
+        };
+        self.resource_bar_style
+    }
+
+    pub fn cycle_lighting_mode(&mut self) -> LightingMode {
+        use LightingMode::*;
+        self.lighting_mode = match self.lighting_mode {
+            Color => White,
+            White => Retro,
+            Retro => Trippy,
+            Trippy => Color,
+        };
+        self.lighting_mode
+    }
+
+    pub fn set_cursor_colors(&mut self, fill: Color, border: Color) {
+        self.cursor_color = fill;
+        self.cursor_border_color = border;
     }
 
     /// Set touch overlay opacity, clamping to `0..=1`.
@@ -270,6 +400,63 @@ mod tests {
             (actual - expected).abs() < 1e-5,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn tabs_and_display_options_cycle_in_order() {
+        use SettingsTab::*;
+        let mut tab = SettingsTab::default();
+        for expected in [General, Interface, Video, Volume, Cursor, Controls] {
+            assert_eq!(tab, expected);
+            assert_eq!(tab.next().previous(), tab);
+            tab = tab.next();
+        }
+        assert_eq!(tab, General);
+        let mut settings = Settings::default();
+        for style in [
+            ResourceBarStyle::Fancy,
+            ResourceBarStyle::Bars,
+            ResourceBarStyle::Classic,
+        ] {
+            assert_eq!(settings.cycle_resource_bar_style(), style);
+        }
+        for mode in [
+            LightingMode::White,
+            LightingMode::Retro,
+            LightingMode::Trippy,
+            LightingMode::Color,
+        ] {
+            assert_eq!(settings.cycle_lighting_mode(), mode);
+        }
+    }
+
+    #[test]
+    fn sliders_clamp_on_edit_and_when_loading_a_snapshot() {
+        let mut settings = Settings::default();
+        settings.set_ui_scale(-1.0);
+        assert_close(settings.ui_scale, 0.75);
+        settings.set_ui_scale(f32::NAN);
+        assert_close(settings.ui_scale, 1.0);
+        settings.set_parallax_percent(255);
+        assert_eq!(settings.parallax_percent, 100);
+        settings.set_parallax_percent(0);
+        assert_eq!(settings.parallax_percent, 0);
+        settings.set_cursor_colors(Color::BLACK, Color::TRANSPARENT);
+        settings.audio.set_master_volume(-1.0);
+        settings.audio.set_sound_volume(1.5);
+        settings.audio.set_music_volume(0.25);
+        settings.audio.set_ambient_volume(f32::NAN);
+        settings.ui_scale = 3.0;
+        settings.parallax_percent = 105;
+        let loaded = settings.sanitized();
+        assert_close(loaded.ui_scale, 2.0);
+        assert_eq!(loaded.parallax_percent, 100);
+        assert_eq!(loaded.cursor_color, Color::BLACK);
+        assert_eq!(loaded.cursor_border_color, Color::TRANSPARENT);
+        assert_close(loaded.audio.master_volume, 0.0);
+        assert_close(loaded.audio.sound_volume, 1.0);
+        assert_close(loaded.audio.music_volume, 0.25);
+        assert_close(loaded.audio.ambient_volume, 0.7);
     }
 
     #[test]

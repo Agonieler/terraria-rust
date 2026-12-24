@@ -5,11 +5,45 @@
 //! defeat conditions depend only on the encounter state and explicit inputs.
 
 use alloc::vec::Vec;
-use tr_core::{ProjId, Vec2};
+use tr_core::{ItemId, NpcId, ProjId, Vec2};
 
 pub use crate::combat::DifficultyMode;
 use crate::projectile::{ProjAiStyle, Projectile};
 use crate::tiles::TILE_SIZE_F32;
+
+/// Health for a single encounter. Summoned minions never change the denominator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BossBarSnapshot {
+    pub name: &'static str,
+    pub boss_head_id: u16,
+    pub life: i32,
+    pub max_life: i32,
+    pub enraged: bool,
+}
+
+impl BossBarSnapshot {
+    fn from_parts(
+        name: &'static str,
+        boss_head_id: u16,
+        enraged: bool,
+        parts: &[BossPart],
+    ) -> Self {
+        let mut bar = Self {
+            name,
+            boss_head_id,
+            enraged,
+            life: 0,
+            max_life: 0,
+        };
+        for part in parts {
+            bar.max_life = bar.max_life.saturating_add(part.max_life);
+            if part.is_alive() {
+                bar.life = bar.life.saturating_add(part.life);
+            }
+        }
+        bar
+    }
+}
 
 /// Inputs sampled together at the start of a simulation tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +196,10 @@ impl BossPart {
         dealt
     }
 
+    pub fn center(&self) -> Vec2 {
+        self.position + Vec2::new(self.width, self.height) * 0.5
+    }
+
     /// Whether this part can currently be targeted.
     pub fn is_alive(&self) -> bool {
         self.active && self.life > 0
@@ -286,6 +324,61 @@ pub struct BossEncounter {
 }
 
 impl BossEncounter {
+    /// Include each independently required life pool, even after one twin dies.
+    pub fn bar_snapshot(&self) -> Option<BossBarSnapshot> {
+        if self.phase.is_terminal() || self.parts.is_empty() {
+            return None;
+        }
+        let head = match self.kind {
+            BossKind::KingSlime => 6,
+            BossKind::EyeOfCthulhu => {
+                if self.phase == BossPhase::Phase2 {
+                    3
+                } else {
+                    2
+                }
+            }
+            BossKind::EaterOfWorlds => 1,
+            BossKind::BrainOfCthulhu => 0,
+            BossKind::QueenBee => 9,
+            BossKind::Skeletron => 12,
+            BossKind::WallOfFlesh => 17,
+            BossKind::TheTwins => {
+                if self.parts[0].is_alive() {
+                    10
+                } else {
+                    14
+                }
+            }
+            BossKind::TheDestroyer => 16,
+            BossKind::SkeletronPrime => 13,
+            BossKind::Plantera => {
+                if self.phase == BossPhase::Phase2 {
+                    8
+                } else {
+                    7
+                }
+            }
+            BossKind::Golem => 4,
+            BossKind::LunaticCultist => 20,
+            BossKind::CelestialPillars => 26,
+            BossKind::MoonLord => 21,
+        };
+        let count = match self.kind {
+            BossKind::EaterOfWorlds | BossKind::TheTwins | BossKind::BrainOfCthulhu => {
+                self.parts.len()
+            }
+            BossKind::MoonLord => 4.min(self.parts.len()),
+            _ => 1,
+        };
+        Some(BossBarSnapshot::from_parts(
+            self.kind.name(),
+            head,
+            self.enrage_condition_met,
+            &self.parts[..count],
+        ))
+    }
+
     /// Build the encounter anatomy at `anchor`, scaling life for Expert/Master.
     pub fn spawn(kind: BossKind, anchor: Vec2, expert_scale: f32) -> Self {
         let scale = if expert_scale.is_finite() && expert_scale > 0.0 {
@@ -1626,6 +1719,30 @@ pub enum ExtraBossKind {
 }
 
 impl ExtraBossKind {
+    pub const fn summon_item_id(self) -> u16 {
+        match self {
+            Self::QueenSlime => 4988,     // Gelatin Crystal
+            Self::EmpressOfLight => 4961, // Prismatic Lacewing
+            Self::DukeFishron => crate::fishing::TRUFFLE_WORM.get(),
+            Self::Deerclops => 5120, // Deer Thing
+        }
+    }
+
+    pub fn from_summon_item(item: ItemId) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.summon_item_id() == item.get())
+    }
+
+    pub const fn npc_id(self) -> NpcId {
+        match self {
+            Self::QueenSlime => crate::loot::NPC_QUEEN_SLIME,
+            Self::EmpressOfLight => crate::loot::NPC_EMPRESS_OF_LIGHT,
+            Self::DukeFishron => crate::loot::NPC_DUKE_FISHRON,
+            Self::Deerclops => crate::loot::NPC_DEERCLOPS,
+        }
+    }
+
     pub const ALL: [Self; 4] = [
         Self::QueenSlime,
         Self::EmpressOfLight,
@@ -1683,6 +1800,36 @@ pub struct ExtraBossEncounter {
 }
 
 impl ExtraBossEncounter {
+    pub fn bar_snapshot(&self) -> Option<BossBarSnapshot> {
+        if self.phase.is_terminal() || self.parts.is_empty() {
+            return None;
+        }
+        let head = match self.kind {
+            ExtraBossKind::QueenSlime => {
+                if self.winged() {
+                    36
+                } else {
+                    35
+                }
+            }
+            ExtraBossKind::EmpressOfLight => 34,
+            ExtraBossKind::DukeFishron => {
+                if self.phase == ExtraBossPhase::Phase1 {
+                    18
+                } else {
+                    19
+                }
+            }
+            ExtraBossKind::Deerclops => 39,
+        };
+        Some(BossBarSnapshot::from_parts(
+            self.kind.name(),
+            head,
+            self.enrage_condition_met,
+            &self.parts[..1],
+        ))
+    }
+
     pub fn spawn(kind: ExtraBossKind, anchor: Vec2, expert_scale: f32) -> Self {
         let (size, life, defense, damage) = match kind {
             ExtraBossKind::QueenSlime => ((114.0, 100.0), 18000, 26, 60),
@@ -2295,7 +2442,7 @@ fn projectile(raw: u16) -> ProjId {
 }
 
 /// Fast deterministic square root without `std` math intrinsics.
-fn sqrt_f32(value: f32) -> f32 {
+pub(crate) fn sqrt_f32(value: f32) -> f32 {
     if value <= 0.0 {
         return 0.0;
     }
@@ -2363,6 +2510,34 @@ fn follow(part: &mut BossPart, anchor: Vec2, speed: f32, spacing: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_snapshots_cover_every_encounter_and_exclude_minions() {
+        for kind in BossKind::ALL {
+            let boss = BossEncounter::spawn(kind, Vec2::ZERO, 1.0);
+            let bar = boss.bar_snapshot().unwrap();
+            assert_eq!(bar.name, kind.name());
+            assert_eq!(bar.life, bar.max_life);
+            assert!(bar.life > 0);
+        }
+        let mut twins = spawn(BossKind::TheTwins);
+        let initial = twins.bar_snapshot().unwrap();
+        let dealt = twins.damage_part(0, i32::MAX);
+        let bar = twins.bar_snapshot().unwrap();
+        assert_eq!(bar.max_life, initial.max_life);
+        assert_eq!(bar.life, initial.life - dealt);
+        for kind in ExtraBossKind::ALL {
+            let item = ItemId::new(kind.summon_item_id()).unwrap();
+            assert_eq!(ExtraBossKind::from_summon_item(item), Some(kind));
+            let mut boss = extra(kind);
+            let initial = boss.bar_snapshot().unwrap();
+            assert_eq!(initial.name, kind.name());
+            boss.parts.push(boss.parts[0].clone());
+            assert_eq!(boss.bar_snapshot(), Some(initial));
+            boss.damage_part(0, i32::MAX);
+            assert_eq!(boss.bar_snapshot(), None);
+        }
+    }
 
     fn context() -> BossStepContext {
         BossStepContext {

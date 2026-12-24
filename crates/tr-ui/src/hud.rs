@@ -135,9 +135,57 @@ pub struct DebugOverlay {
     pub detail: Option<String>,
 }
 
+/// A timed event or invasion, independent of the boss health bar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventBar {
+    pub title: String,
+    pub progress: f32,
+    pub wave: Option<u8>,
+    pub points: Option<u32>,
+    pub icon_id: u16,
+}
+
+impl EventBar {
+    pub fn new(title: impl Into<String>, progress: f32, icon_id: u16) -> Self {
+        let mut bar = Self {
+            title: title.into(),
+            icon_id,
+            ..Self::default()
+        };
+        bar.set_progress(progress);
+        bar
+    }
+
+    pub fn set_progress(&mut self, progress: f32) {
+        self.progress = if progress.is_nan() {
+            0.0
+        } else {
+            progress.clamp(0.0, 1.0)
+        };
+    }
+}
+
+/// Display order and localized text come from the shell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InfoAccessoryRow {
+    pub icon_id: u8,
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveHudExtras {
+    pub event_bar: Option<EventBar>,
+    pub info_rows: Vec<InfoAccessoryRow>,
+    pub hotbar_locked: bool,
+    pub selected_item_name: String,
+    pub resource_style: crate::settings::ResourceBarStyle,
+}
+
 /// Presentation state for all HUD widgets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudModel {
+    pub extras: ActiveHudExtras,
     /// Current life.
     pub life: u32,
     /// Maximum life, up to [`MAX_LIFE_CAP`].
@@ -167,6 +215,7 @@ pub struct HudModel {
 impl Default for HudModel {
     fn default() -> Self {
         Self {
+            extras: ActiveHudExtras::default(),
             life: 100,
             max_life: 100,
             mana: 20,
@@ -374,9 +423,17 @@ impl HudModel {
         self.buffs.retain(|active| active.remaining_ticks > 0);
     }
 
+    /// The lock suppresses pointer selection while keeping key bindings usable.
+    pub fn click_hotbar_slot(&mut self, index: usize) -> bool {
+        !self.extras.hotbar_locked && self.select_slot(index)
+    }
+
     /// Select a hotbar slot. Returns false for an out-of-range index.
     pub fn select_slot(&mut self, index: usize) -> bool {
         if index < MAX_HOTBAR_SLOTS {
+            if self.selected_slot != index {
+                self.extras.selected_item_name.clear();
+            }
             self.selected_slot = index;
             true
         } else {
@@ -388,12 +445,15 @@ impl HudModel {
     pub fn cycle_slot(&mut self, delta: i32) {
         let count = MAX_HOTBAR_SLOTS as i32;
         let current = self.selected_slot.min(MAX_HOTBAR_SLOTS - 1) as i32;
-        self.selected_slot = (current + delta).rem_euclid(count) as usize;
+        self.select_slot((current + delta % count).rem_euclid(count) as usize);
     }
 
     /// Set a hotbar slot entry. Returns false for an out-of-range index.
     pub fn set_slot(&mut self, index: usize, slot: HotbarSlot) -> bool {
         if let Some(target) = self.hotbar.get_mut(index) {
+            if index == self.selected_slot && (target.item != slot.item || slot.is_empty()) {
+                self.extras.selected_item_name.clear();
+            }
             *target = slot;
             true
         } else {
@@ -410,6 +470,20 @@ impl HudModel {
     pub fn selected_hotbar_slot(&self) -> Option<&HotbarSlot> {
         self.hotbar
             .get(self.selected_slot.min(MAX_HOTBAR_SLOTS - 1))
+    }
+
+    pub fn set_event_bar(&mut self, mut bar: EventBar) {
+        bar.set_progress(bar.progress);
+        self.extras.event_bar = Some(bar);
+    }
+
+    pub fn clear_event_bar(&mut self) {
+        self.extras.event_bar = None;
+    }
+
+    pub fn set_info_rows(&mut self, rows: impl IntoIterator<Item = InfoAccessoryRow>) {
+        self.extras.info_rows.clear();
+        self.extras.info_rows.extend(rows);
     }
 
     /// Set or replace the boss bar.
@@ -466,6 +540,69 @@ mod tests {
             (actual - expected).abs() < 1e-5,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn event_and_information_rows_are_independent_of_boss_status() {
+        let mut hud = HudModel::default();
+        assert_eq!(hud.extras, ActiveHudExtras::default());
+        assert_eq!(
+            hud.extras.resource_style,
+            crate::settings::Settings::default().resource_bar_style
+        );
+        hud.set_boss_bar("Sentinel", 1, 2);
+        let mut event = EventBar::new("Storm", -0.1, 32);
+        assert_close(event.progress, 0.0);
+        event.set_progress(f32::NAN);
+        assert_close(event.progress, 0.0);
+        event.set_progress(0.75);
+        assert_close(event.progress, 0.75);
+        event.wave = Some(2);
+        event.points = Some(80);
+        event.progress = 1.1;
+        hud.set_event_bar(event);
+        let bar = hud.extras.event_bar.as_ref().unwrap();
+        assert_close(bar.progress, 1.0);
+        assert_eq!((bar.wave, bar.points, bar.icon_id), (Some(2), Some(80), 32));
+        let rows = [
+            InfoAccessoryRow {
+                icon_id: 3,
+                label: "Time".into(),
+                value: "12:00".into(),
+            },
+            InfoAccessoryRow {
+                icon_id: 1,
+                label: "Speed".into(),
+                value: "0".into(),
+            },
+        ];
+        hud.set_info_rows(rows.clone());
+        hud.clear_event_bar();
+        assert!(hud.extras.event_bar.is_none());
+        assert!(hud.boss_bar.is_some());
+        assert_eq!(hud.extras.info_rows, rows);
+        hud.set_info_rows([]);
+        assert!(hud.extras.info_rows.is_empty());
+    }
+
+    #[test]
+    fn hotbar_lock_and_item_name_follow_selection() {
+        let mut hud = HudModel::new();
+        hud.extras.hotbar_locked = true;
+        hud.extras.selected_item_name = "Tool".into();
+        assert!(!hud.click_hotbar_slot(2));
+        assert_eq!(hud.extras.selected_item_name, "Tool");
+        hud.cycle_slot(1);
+        assert_eq!(hud.selected_slot, 1);
+        assert!(hud.extras.selected_item_name.is_empty());
+        hud.extras.hotbar_locked = false;
+        assert!(hud.click_hotbar_slot(2));
+        hud.set_slot(2, HotbarSlot::new(ItemId::MIN, 5));
+        hud.extras.selected_item_name = "Stack".into();
+        hud.set_slot(2, HotbarSlot::new(ItemId::MIN, 4));
+        assert_eq!(hud.extras.selected_item_name, "Stack");
+        hud.set_slot(2, HotbarSlot::default());
+        assert!(hud.extras.selected_item_name.is_empty());
     }
 
     #[test]

@@ -7,21 +7,37 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use tr_core::{DustId, IVec2, ItemId, NpcId, PrefixId, ProjId, Rect, TileId, Vec2, WallId};
+use tr_core::{BuffId, DustId, IVec2, ItemId, NpcId, PrefixId, ProjId, Rect, TileId, Vec2, WallId};
 
-use crate::bosses::{BossEncounter, BossKind, BossPhase, BossProjectileSpawn};
+use crate::achievements::{
+    BannerTracker, BestiaryState, JourneyPowers, ResearchCategory, ResearchProgress, ResearchState,
+};
+pub use crate::bosses::BossBarSnapshot;
+use crate::bosses::{
+    BossEncounter, BossKind, BossPart, BossPhase, BossProjectileSpawn, BossStepContext,
+    ExtraBossEncounter, ExtraBossKind, ExtraBossPhase,
+};
 use crate::catalog::{GameCatalog, ItemDef, ProjDef, TileDef, UseStyle};
 use crate::combat::{
     BuffSet, DamageClass, DefenderStats, DifficultyMode, HitRequest, Vitals, resolve_hit,
 };
-use crate::events::{BossProgression, WorldEventNotice, WorldEvents};
+use crate::events::{BossProgression, InvasionKind, WorldEventNotice, WorldEvents};
 use crate::fishing::{
-    AnglerQuestState, BobberState, CatchOutcome, FishingConditions, FishingSession,
+    AnglerQuest, AnglerQuestState, AnglerReward, BobberState, CatchOutcome, FishingConditions,
+    FishingRng, FishingSession,
 };
 use crate::framing;
+use crate::furniture::{
+    self, AreaBuffScan, BedState, PersonalStorage, PylonKind, PylonNetwork, PylonTeleportContext,
+    VaultBank, VaultKind, WorldHazards,
+};
 use crate::hardmode::{
     self, AltarSmashReport, ClentaminatorSolution, HardmodeConversionReport, HardmodeOreState,
     HardmodeRng,
+};
+use crate::invasions::{
+    LunarEventState, MoonEventKind, MoonEventState, OldOnesArmyState, OoaPhase, PillarKind,
+    StandardInvasion, StandardInvasionKind,
 };
 use crate::inventory::{ItemStack, PlayerInventory};
 use crate::item_behaviors::{
@@ -64,8 +80,8 @@ use crate::spawner::{
 };
 use crate::tiles::{LiquidKind, TILE_SIZE_F32, TileCell, WorldTiles};
 use crate::town::{
-    DefaultHousingClassifier, HousingError, HousingReport, ShopInventory, TownBiome,
-    calculate_happiness, validate_housing,
+    DefaultHousingClassifier, HappinessReport, HousingError, HousingReport, ShopInventory,
+    TownBiome, calculate_happiness, validate_housing,
 };
 use crate::wiring::{WireColor, WireEvent, WiringEngine};
 use crate::worldgen::{EvilKind, GeneratedWorld, WorldRng};
@@ -208,6 +224,72 @@ pub struct SessionTickSummary {
     pub active_projectiles: usize,
 }
 
+/// Independent encounters retained after completion so the host can inspect results.
+#[derive(Clone, Debug, Default)]
+pub struct InvasionManager {
+    pub standard: Option<StandardInvasion>,
+    pub moon: Option<MoonEventState>,
+    pub old_ones_army: Option<OldOnesArmyState>,
+    pub lunar: Option<LunarEventState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EventBarSnapshot {
+    pub name: &'static str,
+    pub progress: f32,
+    pub wave: u8,
+    pub points: u32,
+}
+
+impl EventBarSnapshot {
+    fn new(name: &'static str, wave: u8, points: u32, goal: u32) -> Self {
+        Self {
+            name,
+            wave,
+            points,
+            progress: (points as f32 / goal.max(1) as f32).min(1.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FurnitureManager {
+    pub bed: BedState,
+    pub pylons: PylonNetwork,
+    pub storage: PersonalStorage,
+    pub area: AreaBuffScan,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct JourneyState {
+    pub powers: JourneyPowers,
+    pub research: ResearchState,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProgressionTracker {
+    pub bestiary: BestiaryState,
+    pub banners: BannerTracker,
+    pub journey: JourneyState,
+}
+
+/// Accessory readings at the current tick. Depth increases downwards and east is positive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoReadout {
+    pub time_text: String,
+    pub depth_feet: i32,
+    pub layer_name: &'static str,
+    pub compass_feet: i32,
+    pub nearby_enemies: u16,
+    pub rarest_creature: Option<u16>,
+    pub dps: u32,
+    pub speed_mph: u32,
+    pub wind_mph: i32,
+    pub raining: bool,
+    pub moon_phase: u8,
+    pub fishing_power: u16,
+}
+
 /// Unified deterministic headless simulation session.
 #[derive(Clone, Debug)]
 pub struct GameSession {
@@ -277,6 +359,17 @@ pub struct GameSession {
     pub shimmer: ShimmerTable,
     /// Active boss encounter, if any.
     pub active_boss: Option<BossEncounter>,
+    pub active_extra_boss: Option<ExtraBossEncounter>,
+    pub invasions: InvasionManager,
+    pub furniture: FurnitureManager,
+    pub progression: ProgressionTracker,
+    // Key homes by NPC type so they survive a respawn or pool slot reuse.
+    town_homes: alloc::collections::BTreeMap<NpcId, IVec2>,
+    angler_rng: FishingRng,
+    pending_notices: Vec<WorldEventNotice>,
+    damage_history: [u32; 60],
+    death_message: Option<&'static str>,
+    dropped_coins: u64,
     /// Vanilla 1.4.6.2 loot database.
     pub loot_db: LootDatabase,
     /// Deterministic RNG used for loot rolls.
@@ -299,7 +392,7 @@ pub struct GameSession {
     evil: EvilKind,
     reforge_rng: ReforgeRng,
     combat_rng: WorldRng,
-    spawn_elapsed: u16,
+    spawn_elapsed: f32,
     extra_jumps_used: u8,
     player_immune_ticks: u16,
     item_use_cooldown: u16,
@@ -307,6 +400,12 @@ pub struct GameSession {
     item_use_style: AnimUseStyle,
     item_aim_angle: f32,
     boss_loot_dropped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CombatTarget {
+    Npc(usize),
+    BossPart(usize),
 }
 
 impl ItemSource for PlayerInventory {
@@ -403,6 +502,16 @@ impl GameSession {
             wiring: WiringEngine::new(),
             shimmer: ShimmerTable::vanilla_defaults(),
             active_boss: None,
+            active_extra_boss: None,
+            invasions: InvasionManager::default(),
+            furniture: FurnitureManager::default(),
+            progression: ProgressionTracker::default(),
+            town_homes: alloc::collections::BTreeMap::new(),
+            angler_rng: FishingRng::new(seed ^ 0x414e_474c_4552),
+            pending_notices: Vec::new(),
+            damage_history: [0; 60],
+            death_message: None,
+            dropped_coins: 0,
             loot_db: LootDatabase::vanilla_1_4_6(),
             loot_rng: LootRng::new(seed),
             fishing: FishingSession::new(FishingConditions::default(), 0),
@@ -416,7 +525,7 @@ impl GameSession {
             evil: EvilKind::Corruption,
             reforge_rng: ReforgeRng::new(seed ^ 0x0052_4546_4f52_4745),
             combat_rng: WorldRng::new(seed ^ 0x434f_4d42_4154),
-            spawn_elapsed: 0,
+            spawn_elapsed: 0.0,
             extra_jumps_used: 0,
             player_immune_ticks: 0,
             item_use_cooldown: 0,
@@ -425,8 +534,212 @@ impl GameSession {
             item_aim_angle: 0.0,
             boss_loot_dropped: false,
         };
+        session.roll_angler_quest();
         session.recompute_light();
         session
+    }
+
+    // Older callers can still trigger a sized invasion through WorldEvents.
+    fn standard_invasion(&self) -> Option<StandardInvasion> {
+        if let Some(event) = self.invasions.standard.as_ref().filter(|e| !e.completed) {
+            return Some(event.clone());
+        }
+        let kind = match self.events.invasion {
+            InvasionKind::None => return None,
+            InvasionKind::GoblinArmy => StandardInvasionKind::GoblinArmy,
+            InvasionKind::FrostLegion => StandardInvasionKind::FrostLegion,
+            InvasionKind::PirateInvasion => StandardInvasionKind::PirateInvasion,
+            InvasionKind::MartianMadness => StandardInvasionKind::MartianMadness,
+        };
+        Some(StandardInvasion {
+            kind,
+            progress: self.events.invasion_progress,
+            total_required: self.events.invasion_size,
+            kills: self.events.invasion_progress,
+            completed: false,
+        })
+    }
+
+    pub fn active_event_bar(&self) -> Option<EventBarSnapshot> {
+        if let Some(event) = self.standard_invasion() {
+            let name = match event.kind {
+                StandardInvasionKind::GoblinArmy => "Goblin Army",
+                StandardInvasionKind::FrostLegion => "Frost Legion",
+                StandardInvasionKind::PirateInvasion => "Pirate Invasion",
+                StandardInvasionKind::MartianMadness => "Martian Madness",
+            };
+            return Some(EventBarSnapshot::new(
+                name,
+                0,
+                event.progress,
+                event.total_required,
+            ));
+        }
+        if let Some(moon) = self.invasions.moon.as_ref().filter(|m| m.active) {
+            let name = match moon.kind {
+                MoonEventKind::PumpkinMoon => "Pumpkin Moon",
+                MoonEventKind::FrostMoon => "Frost Moon",
+            };
+            let base = moon.kind.wave_threshold(moon.wave);
+            let mut bar = EventBarSnapshot::new(name, moon.wave, moon.wave_points, 1);
+            bar.progress = moon.next_wave_threshold().map_or(1.0, |next| {
+                (moon.wave_points.saturating_sub(base) as f32
+                    / next.saturating_sub(base).max(1) as f32)
+                    .min(1.0)
+            });
+            return Some(bar);
+        }
+        if let Some(army) = self
+            .invasions
+            .old_ones_army
+            .as_ref()
+            .filter(|a| a.is_active())
+        {
+            return Some(EventBarSnapshot::new(
+                "Old One's Army",
+                army.wave,
+                army.wave_points,
+                army.wave_points_required,
+            ));
+        }
+        let lunar = self.invasions.lunar.as_ref()?;
+        let tile = player_tile(&self.player);
+        if lunar.countdown_started {
+            let duration = crate::invasions::MOON_LORD_COUNTDOWN_TICKS;
+            return Some(EventBarSnapshot::new(
+                "Impending Doom",
+                0,
+                duration.saturating_sub(lunar.countdown_ticks),
+                duration,
+            ));
+        }
+        let p = lunar
+            .pillars
+            .iter()
+            .filter(|p| !p.destroyed)
+            .min_by_key(|p| tile_distance_squared(tile, p.position))?;
+        let name = match p.kind {
+            PillarKind::Solar => "Solar Pillar",
+            PillarKind::Vortex => "Vortex Pillar",
+            PillarKind::Nebula => "Nebula Pillar",
+            PillarKind::Stardust => "Stardust Pillar",
+        };
+        Some(EventBarSnapshot::new(
+            name,
+            0,
+            p.shield_kills,
+            p.shield_kills_required,
+        ))
+    }
+
+    fn event_spawn(&mut self, hardmode: bool) -> Option<NpcId> {
+        if let Some(event) = self.standard_invasion() {
+            return Some(event.pick_spawn(self.spawner_rng.next_u32(), hardmode));
+        }
+        if let Some(moon) = self.invasions.moon.as_ref().filter(|m| m.active) {
+            return Some(moon.pick_spawn(self.spawner_rng.next_u32()));
+        }
+        if let Some(army) = self
+            .invasions
+            .old_ones_army
+            .as_ref()
+            .filter(|a| a.phase == OoaPhase::WaveActive)
+        {
+            return army.spawn_portal_enemy(0, self.spawner_rng.next_u32());
+        }
+        None
+    }
+
+    fn step_invasions(&mut self, notices: &mut Vec<WorldEventNotice>) {
+        if let Some(moon) = &mut self.invasions.moon {
+            moon.tick(self.events.day_time);
+        }
+        if let Some(army) = &mut self.invasions.old_ones_army {
+            army.tick();
+        }
+        if let Some(lunar) = &mut self.invasions.lunar {
+            lunar.tick();
+            if lunar.countdown_started
+                && !self
+                    .events
+                    .progression
+                    .contains(BossProgression::FOUR_PILLARS)
+            {
+                notices.extend(self.events.defeat_boss(BossProgression::FOUR_PILLARS));
+            }
+            // Only exposed pillars enter the damageable NPC pool.
+            for p in lunar.pillars.iter().filter(|p| p.is_vulnerable()) {
+                let id = p.kind.npc_id();
+                if !self
+                    .npcs
+                    .slots
+                    .iter()
+                    .any(|npc| npc.active && npc.npc_id == id)
+                {
+                    let mut npc = Npc::new(
+                        vanilla_template(id),
+                        Vec2::new(p.position.x as f32, p.position.y as f32) * TILE_SIZE_F32,
+                    );
+                    npc.no_gravity = true;
+                    npc.no_tile_collide = true;
+                    npc.max_life = 20_000;
+                    npc.life = npc.max_life;
+                    self.npcs.spawn(npc);
+                }
+            }
+            if lunar.moon_lord_ready && self.player.alive && self.spawn_boss(BossKind::MoonLord) {
+                self.invasions.lunar = None;
+            }
+        }
+    }
+
+    fn record_enemy_kill(&mut self, id: NpcId, position: Vec2, is_boss: bool) {
+        self.progression.bestiary.register_kill(id, is_boss);
+        if self.progression.banners.register_kill(id).is_some()
+            && let Some(item) = banner_item(id)
+        {
+            self.grant_player_item(item, 1);
+        }
+        if self
+            .standard_invasion()
+            .is_some_and(|event| event.spawn_pool(true).contains(&id))
+        {
+            if let Some(event) = self.invasions.standard.as_mut().filter(|e| !e.completed) {
+                event.register_kill(id, 1);
+            } else {
+                self.pending_notices
+                    .extend(self.events.record_invasion_kill());
+            }
+        }
+        if let Some(moon) = &mut self.invasions.moon
+            && (moon.enemy_pool().contains(&id) || moon.miniboss_pool().contains(&id))
+        {
+            moon.register_kill(id, 1);
+        }
+        if let Some(army) = &mut self.invasions.old_ones_army
+            && army.spawn_pool().contains(&id)
+        {
+            army.register_kill(id, 1);
+        }
+        if let Some(boss) = &mut self.active_boss {
+            boss.register_kill();
+        }
+        if let Some(lunar) = &mut self.invasions.lunar {
+            if PillarKind::from_npc_id(id).is_some() {
+                lunar.kill_pillar_npc(id);
+            } else {
+                let tile = pixel_tile(position);
+                if let Some(p) = lunar
+                    .pillars
+                    .iter()
+                    .filter(|p| !p.destroyed)
+                    .min_by_key(|p| tile_distance_squared(tile, p.position))
+                    && tile_distance_squared(tile, p.position) <= 100 * 100
+                {
+                    lunar.register_shield_kill(p.kind);
+                }
+            }
+        }
     }
 
     /// Rescan immediately, for example after a teleport or a large world edit.
@@ -439,7 +752,7 @@ impl GameSession {
     pub fn set_auto_spawn(&mut self, enabled: bool) {
         if self.auto_spawn_enabled != enabled {
             self.auto_spawn_enabled = enabled;
-            self.spawn_elapsed = 0;
+            self.spawn_elapsed = 0.0;
             if enabled {
                 self.refresh_biome();
             }
@@ -456,7 +769,9 @@ impl GameSession {
             night: !self.events.day_time,
             blood_moon: self.events.blood_moon,
             eclipse: self.events.solar_eclipse,
-            invasion: self.events.invasion.is_active(),
+            invasion: self.active_event_bar().is_some(),
+            water_candle: self.furniture.area.water_candle,
+            peace_candle: self.furniture.area.peace_candle,
             ..SpawnModifiers::default()
         };
         for npc in self.npcs.slots.iter().filter(|npc| npc.active) {
@@ -473,11 +788,15 @@ impl GameSession {
             }
         }
         let budget = compute_spawn_budget(self.current_biome.depth, &modifiers);
-        self.spawn_elapsed += 1;
-        if f32::from(self.spawn_elapsed) < budget.spawn_interval_ticks {
+        let rate = self.journey_powers().spawn_rate_mult;
+        if rate == 0.0 {
             return;
         }
-        self.spawn_elapsed = 0;
+        self.spawn_elapsed += rate;
+        if self.spawn_elapsed < budget.spawn_interval_ticks {
+            return;
+        }
+        self.spawn_elapsed = 0.0;
         if nearby >= budget.max_spawns {
             return;
         }
@@ -508,11 +827,15 @@ impl GameSession {
             critters_only: budget.critter_only,
             ..SpawnConditions::from_biome_counts(&self.current_biome)
         };
-        let Some(candidate) = select_spawn_npc(&conditions, &mut self.spawner_rng) else {
+        let (id, critter) = if let Some(id) = self.event_spawn(conditions.hardmode) {
+            (id, false)
+        } else if let Some(candidate) = select_spawn_npc(&conditions, &mut self.spawner_rng) {
+            (candidate.npc_id, candidate.is_critter)
+        } else {
             return;
         };
-        let mut template = vanilla_template(candidate.npc_id);
-        if candidate.is_critter {
+        let mut template = vanilla_template(id);
+        if critter {
             template.friendly = true;
             template.damage = 0;
         }
@@ -563,6 +886,14 @@ impl GameSession {
         }
         self.recompute_equipment();
         let biome = self.refresh_biome();
+        if let Some(kind) = ExtraBossKind::from_summon_item(item_id) {
+            if !self.spawn_extra_boss(kind) {
+                return ConsumableOutcome::NotReady;
+            }
+            self.player.inventory.consume_item(item_id, 1);
+            self.begin_item_use(AnimUseStyle::HoldUp, 0.0, 17);
+            return ConsumableOutcome::Used;
+        }
         let context = ConsumableContext {
             is_day: self.events.day_time,
             in_corruption: biome.has(BiomeFlags::CORRUPTION),
@@ -641,10 +972,280 @@ impl GameSession {
     /// are represented as an invalid report; use [`HousingReport::is_ok`],
     /// [`HousingReport::unwrap`], or [`HousingReport::err`] to inspect them.
     pub fn check_housing(&self, tile: IVec2) -> HousingReport {
-        match validate_housing(&self.world, tile, &DefaultHousingClassifier::new()) {
+        match self.check_housing_at(tile) {
             Ok(report) => report,
             Err(error) => housing_error_report(error, tile),
         }
+    }
+
+    pub fn check_housing_at(&self, tile: IVec2) -> Result<HousingReport, HousingError> {
+        validate_housing(&self.world, tile, &DefaultHousingClassifier)
+    }
+
+    fn town_npcs(&self) -> impl Iterator<Item = &Npc> {
+        self.npcs.slots.iter().filter(|npc| {
+            npc.active
+                && (npc.ai_style == NpcAiStyle::TownNpc
+                    || self
+                        .catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.npc(npc.npc_id))
+                        .is_some_and(|def| def.town_npc))
+        })
+    }
+
+    pub fn assign_npc_home(&mut self, npc_slot: usize, tile: IVec2) -> Result<(), &'static str> {
+        let id = self
+            .town_npcs()
+            .find(|npc| npc.slot == npc_slot)
+            .ok_or("No town NPC in that slot")?
+            .npc_id;
+        let home = self
+            .check_housing_at(tile)
+            .map_err(|_| "Invalid housing")?
+            .home_tile;
+        if self
+            .town_homes
+            .iter()
+            .any(|(&other, &assigned)| other != id && assigned == home)
+        {
+            return Err("Housing is already occupied");
+        }
+        self.town_homes.insert(id, home);
+        Ok(())
+    }
+
+    pub fn list_town_npc_homes(&self) -> Vec<(usize, u16, Option<IVec2>)> {
+        self.town_npcs()
+            .map(|npc| {
+                (
+                    npc.slot,
+                    npc.npc_id.get(),
+                    self.town_homes.get(&npc.npc_id).copied(),
+                )
+            })
+            .collect()
+    }
+
+    fn town_location(&self, npc: &Npc) -> IVec2 {
+        self.town_homes
+            .get(&npc.npc_id)
+            .copied()
+            .unwrap_or_else(|| pixel_tile(npc.center()))
+    }
+
+    fn town_biome(&self, tile: IVec2) -> TownBiome {
+        let counts = scan_biomes(&self.world, tile);
+        for (flag, biome) in [
+            (BiomeFlags::MUSHROOM, TownBiome::Mushroom),
+            (BiomeFlags::HALLOW, TownBiome::Hallow),
+            (BiomeFlags::JUNGLE, TownBiome::Jungle),
+            (BiomeFlags::SNOW, TownBiome::Snow),
+            (BiomeFlags::DESERT, TownBiome::Desert),
+            (BiomeFlags::OCEAN, TownBiome::Ocean),
+        ] {
+            if counts.has(flag) {
+                return biome;
+            }
+        }
+        if tile.y > self.surface_y {
+            TownBiome::Underground
+        } else {
+            TownBiome::Forest
+        }
+    }
+
+    pub fn npc_happiness_report(&self, npc_slot: usize) -> Option<HappinessReport> {
+        let npc = self.town_npcs().find(|npc| npc.slot == npc_slot)?;
+        let tile = self.town_location(npc);
+        let neighbors: Vec<_> = self
+            .town_npcs()
+            .filter(|other| {
+                other.slot != npc_slot
+                    && tile_distance_squared(tile, self.town_location(other)) <= 25 * 25
+            })
+            .map(|other| other.npc_id)
+            .collect();
+        Some(calculate_happiness(
+            npc.npc_id,
+            self.town_biome(tile),
+            &neighbors,
+        ))
+    }
+
+    pub fn guide_recipes_for_item(&self, item_id: u16) -> Vec<usize> {
+        ItemId::new(item_id)
+            .map(|item| self.guide_recipes_for_material(item))
+            .unwrap_or_default()
+    }
+
+    fn world_hazards(&self) -> WorldHazards {
+        let mut hazards = WorldHazards::from_events(
+            &self.events,
+            self.boss_active() || self.npcs.slots.iter().any(|n| n.active && n.boss),
+        );
+        hazards.invasion_active |= self.active_event_bar().is_some();
+        hazards
+    }
+
+    pub fn toggle_door(
+        &mut self,
+        tile: IVec2,
+    ) -> Result<furniture::DoorToggle, furniture::FurnitureError> {
+        furniture::toggle_door(&mut self.world, tile)
+    }
+
+    pub fn interact_bed(
+        &mut self,
+        tile: IVec2,
+    ) -> Result<furniture::BedInteraction, furniture::FurnitureError> {
+        let mut result = furniture::interact_bed(
+            &self.world,
+            player_tile(&self.player),
+            tile,
+            &mut self.furniture.bed,
+        )?;
+        self.player.spawn = result.spawn_point;
+        if !self.player.alive || self.world_hazards().blocks_sleep() {
+            self.furniture.bed.sleeping = false;
+            result.sleeping = false;
+        }
+        Ok(result)
+    }
+
+    pub fn interact_buff_station(&mut self, tile: IVec2) -> Result<BuffId, &'static str> {
+        if !self.player.alive {
+            return Err("Player is dead");
+        }
+        let id = self
+            .world
+            .get(tile)
+            .and_then(|cell| cell.active)
+            .ok_or("No station here")?;
+        let buff = furniture::station_buff(id).ok_or("Not a buff station")?;
+        let ticks = match furniture::station_buff_duration(id) {
+            Some(furniture::BuffDuration::Ticks(ticks)) => ticks,
+            _ => u32::MAX,
+        };
+        self.player
+            .buffs
+            .add(buff, ticks)
+            .then_some(buff)
+            .ok_or("All buff slots are full")
+    }
+
+    fn refresh_area_buffs(&mut self) {
+        let pos = player_tile(&self.player);
+        let mut area = furniture::scan_area_buffs(&self.world, pos);
+        // Tile 42 also includes ordinary lanterns. Styles 7 and 10 occupy
+        // two 18-pixel rows each, with the off state in the next column.
+        for y in pos.y.saturating_sub(furniture::AREA_BUFF_RADIUS_Y)
+            ..=pos.y.saturating_add(furniture::AREA_BUFF_RADIUS_Y)
+        {
+            for x in pos.x.saturating_sub(furniture::AREA_BUFF_RADIUS_X)
+                ..=pos.x.saturating_add(furniture::AREA_BUFF_RADIUS_X)
+            {
+                let Some(cell) = self.world.get(IVec2::new(x, y)) else {
+                    continue;
+                };
+                if cell.active.map(TileId::get) != Some(furniture::HEART_LANTERN_TILE)
+                    || cell.frame_x != 0
+                    || cell.actuated
+                {
+                    continue;
+                }
+                let raw = match cell.frame_y / 36 {
+                    7 => furniture::BUFF_STAR_IN_BOTTLE,
+                    10 => furniture::BUFF_HEART_LAMP,
+                    _ => continue,
+                };
+                if let Ok(buff) = BuffId::new(raw)
+                    && !area.has_buff(buff)
+                {
+                    area.buffs.push(buff);
+                }
+            }
+        }
+        for &buff in &area.buffs {
+            self.player.buffs.add(buff, 16);
+        }
+        self.furniture.area = area;
+    }
+
+    pub fn personal_vault(&self, kind: VaultKind) -> &VaultBank {
+        self.furniture.storage.bank(kind)
+    }
+    pub fn personal_vault_mut(&mut self, kind: VaultKind) -> &mut VaultBank {
+        self.furniture.storage.bank_mut(kind)
+    }
+
+    pub fn register_pylon(
+        &mut self,
+        kind: PylonKind,
+        tile: IVec2,
+    ) -> Result<(), furniture::FurnitureError> {
+        self.furniture.pylons.register(&self.world, kind, tile)
+    }
+
+    fn pylon_biome(&self, tile: IVec2) -> PylonKind {
+        match self.town_biome(tile) {
+            TownBiome::Forest => PylonKind::Forest,
+            TownBiome::Jungle => PylonKind::Jungle,
+            TownBiome::Snow => PylonKind::Snow,
+            TownBiome::Desert => PylonKind::Desert,
+            TownBiome::Mushroom => PylonKind::Mushroom,
+            TownBiome::Ocean => PylonKind::Ocean,
+            TownBiome::Hallow => PylonKind::Hallow,
+            TownBiome::Underground => PylonKind::Cavern,
+        }
+    }
+
+    pub fn teleport_between_pylons(&mut self, from: IVec2, to: IVec2) -> Result<(), &'static str> {
+        if !self.player.alive {
+            return Err("Player is dead");
+        }
+        let network = &self.furniture.pylons;
+        let find = |tile| {
+            network
+                .records()
+                .iter()
+                .find(|record| record.tile == tile && self.world.in_bounds(tile))
+                .map(|record| record.kind)
+                .ok_or("Missing pylon")
+        };
+        let source = find(from)?;
+        let destination = find(to)?;
+        let towns: Vec<_> = self.town_npcs().map(|n| pixel_tile(n.center())).collect();
+        let ctx = PylonTeleportContext::new(
+            player_tile(&self.player),
+            self.pylon_biome(from),
+            self.pylon_biome(to),
+            &towns,
+            self.world_hazards(),
+        );
+        let target =
+            furniture::try_teleport_pylon(network, source, destination, &ctx).map_err(|error| {
+                match error {
+                    furniture::FurnitureError::BossActive => "Boss is active",
+                    furniture::FurnitureError::InvasionActive => "Invasion is active",
+                    furniture::FurnitureError::InsufficientTownNpcs(_) => {
+                        "Not enough nearby town NPCs"
+                    }
+                    furniture::FurnitureError::PlayerTooFarFromPylon => {
+                        "Source pylon is out of reach"
+                    }
+                    furniture::FurnitureError::SamePylon => "Choose a different pylon",
+                    _ => "Pylon biome mismatch",
+                }
+            })?;
+        self.player.body = initial_body(&self.world, target);
+        self.grapple = None;
+        self.fishing.reset();
+        self.furniture.bed.sleeping = false;
+        self.refresh_biome();
+        self.refresh_area_buffs();
+        self.recompute_light();
+        Ok(())
     }
 
     /// Total carried coins, including stacks outside the dedicated coin slots.
@@ -867,19 +1468,112 @@ impl GameSession {
         npc_dialogue::guide_recipes_using(&self.recipes, material)
     }
 
-    /// Spawn a boss encounter anchored at the local player.
-    ///
-    /// Returns `false` while another boss encounter is still alive.
-    pub fn spawn_boss(&mut self, boss: BossId) -> bool {
-        if self
-            .active_boss
+    fn boss_active(&self) -> bool {
+        self.active_boss
             .as_ref()
-            .is_some_and(|encounter| encounter.phase.is_alive())
-        {
+            .is_some_and(|b| b.phase.is_alive())
+            || self
+                .active_extra_boss
+                .as_ref()
+                .is_some_and(|b| !b.phase.is_terminal())
+    }
+
+    pub fn active_boss_bars(&self) -> Vec<BossBarSnapshot> {
+        self.active_boss
+            .iter()
+            .filter_map(BossEncounter::bar_snapshot)
+            .chain(
+                self.active_extra_boss
+                    .iter()
+                    .filter_map(ExtraBossEncounter::bar_snapshot),
+            )
+            .collect()
+    }
+
+    fn effective_difficulty(&self) -> DifficultyMode {
+        if self.difficulty == DifficultyMode::Journey {
+            match self.journey_powers().difficulty_slider {
+                v if v >= 3.0 => DifficultyMode::Master,
+                v if v >= 2.0 => DifficultyMode::Expert,
+                _ => DifficultyMode::Journey,
+            }
+        } else {
+            self.difficulty
+        }
+    }
+
+    fn boss_life_scale(&self) -> f32 {
+        match self.effective_difficulty() {
+            DifficultyMode::Classic => 1.0,
+            DifficultyMode::Expert => 1.5,
+            DifficultyMode::Master => 1.9125,
+            DifficultyMode::Journey => self.journey_powers().difficulty_slider,
+        }
+    }
+
+    fn boss_context(&self) -> BossStepContext {
+        let in_home_biome = match self.active_boss.as_ref().map(|b| b.kind) {
+            Some(BossKind::QueenBee | BossKind::Plantera) => {
+                self.current_biome.has(BiomeFlags::JUNGLE)
+            }
+            Some(BossKind::WallOfFlesh) => player_tile(&self.player).y >= self.underworld_y,
+            _ if self
+                .active_extra_boss
+                .as_ref()
+                .is_some_and(|b| b.kind == ExtraBossKind::DukeFishron) =>
+            {
+                self.current_biome.has(BiomeFlags::OCEAN)
+            }
+            _ => true,
+        };
+        BossStepContext {
+            target_pos: player_center(&self.player),
+            target_alive: self.player.alive,
+            is_day: self.events.day_time,
+            in_home_biome,
+            difficulty: self.effective_difficulty(),
+        }
+    }
+
+    fn can_spawn_boss(&self) -> bool {
+        // Keep a defeated encounter until the tick has awarded its loot.
+        !self.boss_active()
+            && (self.boss_loot_dropped
+                || !(self
+                    .active_boss
+                    .as_ref()
+                    .is_some_and(|b| b.phase == BossPhase::Defeated)
+                    || self
+                        .active_extra_boss
+                        .as_ref()
+                        .is_some_and(|b| b.phase == ExtraBossPhase::Defeated)))
+    }
+
+    /// Spawn a boss encounter anchored at the local player.
+    pub fn spawn_boss(&mut self, boss: BossId) -> bool {
+        if !self.can_spawn_boss() {
             return false;
         }
-        let anchor = player_center(&self.player);
-        self.active_boss = Some(BossEncounter::spawn(boss, anchor, 1.0));
+        self.active_extra_boss = None;
+        self.active_boss = Some(BossEncounter::spawn(
+            boss,
+            player_center(&self.player),
+            self.boss_life_scale(),
+        ));
+        self.boss_loot_dropped = false;
+        true
+    }
+
+    pub fn spawn_extra_boss(&mut self, kind: ExtraBossKind) -> bool {
+        if !self.can_spawn_boss() {
+            return false;
+        }
+        self.active_boss = None;
+        self.active_extra_boss = Some(ExtraBossEncounter::spawn(
+            kind,
+            player_center(&self.player),
+            self.boss_life_scale(),
+        ));
         self.boss_loot_dropped = false;
         true
     }
@@ -983,6 +1677,210 @@ impl GameSession {
         launched
     }
 
+    fn journey_powers(&self) -> JourneyPowers {
+        if self.difficulty != DifficultyMode::Journey {
+            return JourneyPowers::default();
+        }
+        let mut powers = self.progression.journey.powers;
+        powers.clamp();
+        powers
+    }
+
+    /// Set elapsed ticks within the selected day or night.
+    pub fn journey_set_time(&mut self, day: bool, ticks: f64) -> Result<(), &'static str> {
+        if self.difficulty != DifficultyMode::Journey {
+            return Err("Journey mode required");
+        }
+        let duration = if day {
+            crate::events::DAY_LENGTH
+        } else {
+            crate::events::NIGHT_LENGTH
+        };
+        if !(0.0..duration).contains(&ticks) {
+            return Err("Invalid time");
+        }
+        self.events.day_time = day;
+        self.events.time = ticks;
+        self.events.blood_moon &= !day;
+        self.events.solar_eclipse &= day;
+        Ok(())
+    }
+
+    pub fn journey_set_weather(
+        &mut self,
+        rain_ticks: u32,
+        intensity: f32,
+        wind: f32,
+    ) -> Result<(), &'static str> {
+        if self.difficulty != DifficultyMode::Journey {
+            return Err("Journey mode required");
+        }
+        if !intensity.is_finite() || !wind.is_finite() {
+            return Err("Invalid weather");
+        }
+        let weather = &mut self.events.weather;
+        weather.set_rain(rain_ticks, if rain_ticks == 0 { 0.0 } else { intensity });
+        weather.set_wind(wind.clamp(-1.0, 1.0));
+        weather.wind_speed_current = weather.wind_speed_target;
+        Ok(())
+    }
+
+    fn research_category(&self, stack: ItemStack) -> ResearchCategory {
+        use ResearchCategory as R;
+        let id = stack.item_id;
+        if self.loot_db.boss_by_bag(id).is_some() {
+            return R::BossBag;
+        }
+        if stack.is_coin() {
+            return R::Coin;
+        }
+        if stack.is_ammo() {
+            return R::Ammo;
+        }
+        match id.get() {
+            19..=22 | 57 | 117 | 175 | 381..=382 | 391 | 704..=707 => return R::Bar,
+            28 | 110 | 188..=190 | 499 | 500 => return R::Potion,
+            _ => {}
+        }
+        if let Some(def) = self.item_def(id) {
+            if def.accessory {
+                return R::Accessory;
+            }
+            if def.defense > 0 {
+                return R::Armor;
+            }
+            if def.ammo != 0 {
+                return R::Ammo;
+            }
+            if def.pick != 0 || def.axe != 0 || def.hammer != 0 {
+                return R::Tool;
+            }
+            if def.damage > 0 && !def.consumable {
+                return R::Weapon;
+            }
+            if def.heal_life > 0 || def.heal_mana > 0 {
+                return R::Potion;
+            }
+            if def.buff_type.is_some() && def.consumable {
+                return R::BuffPotion;
+            }
+            if def.create_wall.is_some() {
+                return R::Wall;
+            }
+            if def.create_tile.is_some() {
+                return R::Block;
+            }
+        }
+        if stack.max_stack == 1 {
+            R::Weapon
+        } else {
+            R::Other
+        }
+    }
+
+    /// Sacrifice only the missing amount, from exactly the selected slot.
+    pub fn journey_research_item(&mut self, slot: usize) -> Result<ResearchProgress, &'static str> {
+        if self.difficulty != DifficultyMode::Journey {
+            return Err("Journey mode required");
+        }
+        let mut stack = self
+            .player
+            .inventory
+            .slots
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .ok_or("Empty inventory slot")?;
+        let id = stack.item_id;
+        let required = self.research_category(stack).requirement();
+        let research = &mut self.progression.journey.research;
+        if research.is_unlocked(id) {
+            return Err("Already researched");
+        }
+        let amount = stack
+            .stack
+            .min(required.saturating_sub(research.sacrificed(id)));
+        let progress = research.sacrifice(id, amount, required);
+        stack.stack -= amount;
+        self.player.inventory.slots[slot] = (!stack.is_empty()).then_some(stack);
+        Ok(progress)
+    }
+
+    pub fn journey_duplicate_item(&mut self, item_id: u16, stack: u16) -> Result<(), &'static str> {
+        if self.difficulty != DifficultyMode::Journey {
+            return Err("Journey mode required");
+        }
+        let id = ItemId::new(item_id).map_err(|_| "Invalid item")?;
+        if !self.progression.journey.research.can_duplicate(id) {
+            return Err("Research incomplete");
+        }
+        let max = self.max_stack_for(id);
+        if stack == 0 || stack > max {
+            return Err("Invalid stack size");
+        }
+        let mut inventory = self.player.inventory.clone();
+        if inventory
+            .pickup_item(ItemStack::new(id, stack, max))
+            .is_some()
+        {
+            return Err("Inventory full");
+        }
+        self.player.inventory = inventory;
+        Ok(())
+    }
+
+    fn roll_angler_quest(&mut self) {
+        let day = self
+            .events
+            .day_count
+            .saturating_add(1)
+            .min(u64::from(u32::MAX)) as u32;
+        let quest = self
+            .angler_quests
+            .roll_daily_quest(day, &mut self.angler_rng);
+        if quest.hardmode && !self.events.progression.is_hardmode() {
+            let pool = &crate::fishing::ANGLER_QUESTS;
+            let offset = self.angler_rng.choose_index(pool.len());
+            self.angler_quests.current_quest = pool
+                .iter()
+                .cycle()
+                .skip(offset)
+                .take(pool.len())
+                .find(|q| !q.hardmode)
+                .copied();
+        }
+        self.fishing.set_active_quest(self.angler_quests.current());
+    }
+
+    pub fn angler_quest_info(&self) -> Option<AnglerQuest> {
+        self.angler_quests.current()
+    }
+
+    pub fn turn_in_angler_quest(&mut self) -> Result<AnglerReward, &'static str> {
+        if !self.player.alive {
+            return Err("Player is dead");
+        }
+        let fish = self.angler_quest_info().ok_or("No active quest")?.fish_item;
+        if self.angler_quests.completed_today {
+            return Err("Quest already completed today");
+        }
+        if self.player.inventory.count_item(fish) == 0 {
+            return Err("Quest fish required");
+        }
+        let reward = self
+            .angler_quests
+            .turn_in(fish, &mut self.angler_rng)
+            .map_err(|_| "Invalid quest")?;
+        self.player.inventory.consume_item(fish, 1);
+        self.fishing.set_active_quest(None);
+        self.grant_player_item(reward.repeatable.item, reward.repeatable.quantity);
+        if let Some(milestone) = reward.milestone {
+            self.grant_player_item(milestone.item, 1);
+        }
+        Ok(reward)
+    }
+
     /// Cast a fishing line with the supplied conditions.
     pub fn cast_fishing_line(&mut self, conditions: FishingConditions) -> bool {
         if !self.player.alive || !matches!(self.fishing.state(), BobberState::Idle) {
@@ -995,7 +1893,12 @@ impl GameSession {
                 ^ 0x0046_4953_4849_4E47;
             self.fishing = FishingSession::new(conditions, seed);
         }
-        self.fishing.set_active_quest(self.angler_quests.current());
+        self.fishing
+            .set_active_quest(if self.angler_quests.completed_today {
+                None
+            } else {
+                self.angler_quests.current()
+            });
         self.fishing.cast().is_ok()
     }
 
@@ -1010,6 +1913,9 @@ impl GameSession {
             CatchOutcome::Item { id, stack, .. } => self.grant_player_item(id, stack),
             CatchOutcome::QuestFish(id) | CatchOutcome::Crate(id) | CatchOutcome::Junk(id) => {
                 self.grant_player_item(id, 1);
+            }
+            CatchOutcome::BossSummon(crate::fishing::DUKE_FISHRON) => {
+                self.spawn_extra_boss(ExtraBossKind::DukeFishron);
             }
             CatchOutcome::BloodMoonEnemy(npc_id) | CatchOutcome::BossSummon(npc_id) => {
                 self.spawn_caught_enemy(npc_id);
@@ -1049,14 +1955,37 @@ impl GameSession {
         self.player_immune_ticks = self.player_immune_ticks.saturating_sub(1);
 
         // 1. Advance world clock, weather, and events.
+        self.damage_history[(tick % 60) as usize] = 0;
+        let powers = self.journey_powers();
+        let hazards = self.world_hazards();
+        if hazards.blocks_sleep() || input.move_input.move_x != 0.0 || input.move_input.jump_pressed
+        {
+            self.furniture.bed.sleeping = false;
+        }
+        let rate = if powers.time_frozen {
+            0.0
+        } else {
+            f64::from(powers.time_speed_mult)
+                * furniture::sleep_time_multiplier(&self.furniture.bed, &hazards)
+        };
+        let day = self.events.day_count;
         let mut event_notices = self.events.tick(
-            1.0,
+            rate,
             self.rng_seed.wrapping_add(tick.wrapping_mul(0x9E37_79B9)),
         );
 
+        if day != self.events.day_count {
+            self.roll_angler_quest();
+        }
+        self.step_invasions(&mut event_notices);
+
         // 2. Player physics, companions, fishing, and world edits.
         self.recompute_equipment();
+        let was_alive = self.player.alive;
         self.step_player(input.move_input);
+        if self.player.alive && (!was_alive || tick % 15 == 1) {
+            self.refresh_area_buffs();
+        }
         self.step_player_animation();
         let pet_center = player_center(&self.player);
         let facing = if self.player.body.velocity.x < -0.01 {
@@ -1093,6 +2022,7 @@ impl GameSession {
 
         // 4. Spread before the periodic biome scan and natural spawning.
         if self.hardmode_spread_enabled
+            && !powers.infection_spread_disabled
             && self.events.progression.is_hardmode()
             && tick % HARDMODE_SPREAD_INTERVAL == 0
         {
@@ -1109,8 +2039,10 @@ impl GameSession {
         if let Some((proj_id, aim_or_velocity, damage)) = input.use_projectile {
             self.spawn_player_projectile(proj_id, aim_or_velocity, damage);
         }
-        event_notices.extend(self.step_boss());
+        self.step_boss();
         self.step_npcs_and_projectiles();
+        event_notices.extend(self.finish_boss());
+        event_notices.append(&mut self.pending_notices);
 
         // 5. Cellular liquids and wire timers.
         let liquid_stats: LiquidStepStats = self
@@ -1233,6 +2165,9 @@ impl GameSession {
 
     fn record_vitals_change(&mut self, before: Vitals) {
         let center = player_center(&self.player);
+        if self.journey_powers().godmode && self.player.alive {
+            self.player.vitals.life = self.player.vitals.life.max(before.life).max(1);
+        }
         let delta = self.player.vitals.life - before.life;
         if delta < 0 {
             self.combat_text
@@ -1250,7 +2185,10 @@ impl GameSession {
                 center,
             );
         }
-        if self.player.vitals.life <= 0 {
+        if self.player.vitals.life <= 0 && self.player.alive {
+            self.death_message = Some("You were slain.");
+            self.furniture.bed.sleeping = false;
+            self.dropped_coins = self.drop_death_coins();
             self.player.alive = false;
             self.player.respawn_timer = RESPAWN_DELAY_TICKS;
             self.player.body.velocity = Vec2::ZERO;
@@ -1393,6 +2331,107 @@ impl GameSession {
         {
             self.grapple = None;
         }
+    }
+
+    pub fn info_readout(&self) -> InfoReadout {
+        let tile = player_tile(&self.player);
+        let minutes =
+            (if self.events.day_time { 270 } else { 1170 } + self.events.time as u32 / 60) % 1440;
+        let hour = minutes / 60;
+        let time_text = alloc::format!(
+            "{}:{:02} {}",
+            (hour + 11) % 12 + 1,
+            minutes % 60,
+            if hour < 12 { "AM" } else { "PM" }
+        );
+        let layer_name = if tile.y >= self.underworld_y {
+            "Underworld"
+        } else if tile.y >= self.rock_y {
+            "Caverns"
+        } else if tile.y > self.surface_y {
+            "Underground"
+        } else if tile.y < self.surface_y / 3 {
+            "Space"
+        } else {
+            "Surface"
+        };
+        let mut nearby_enemies = 0;
+        let mut rarest = None;
+        for npc in self.npcs.slots.iter().filter(|npc| npc.active) {
+            let pos = pixel_tile(npc.center());
+            if pos.x.abs_diff(tile.x) > BIOME_WINDOW_HALF_WIDTH as u32
+                || pos.y.abs_diff(tile.y) > BIOME_WINDOW_HALF_HEIGHT as u32
+            {
+                continue;
+            }
+            if !npc.friendly {
+                nearby_enemies += 1;
+            }
+            // Highest detector priority wins. Equal ranks keep NPC slot order.
+            let id = npc.npc_id.get();
+            let rank = match id {
+                195 | 196 | 475 | 473 | 474 | 667 => 3,
+                45 | 85 | 172 | 198 | 399 | 629 => 2,
+                105 | 106 | 123 | 354 | 374 | 376 | 442..=448 | 579 | 589 | 661 => 1,
+                _ => 0,
+            };
+            if rank > rarest.map_or(0, |(r, _)| r) {
+                rarest = Some((rank, id));
+            }
+        }
+        let speed = crate::bosses::sqrt_f32(self.player.body.velocity.length_squared());
+        let weather = self.events.weather;
+        InfoReadout {
+            time_text,
+            depth_feet: (tile.y - self.surface_y) * 2,
+            layer_name,
+            compass_feet: (tile.x - self.world.width() as i32 / 2) * 2,
+            nearby_enemies,
+            rarest_creature: rarest.map(|(_, id)| id),
+            dps: self
+                .damage_history
+                .iter()
+                .copied()
+                .fold(0, u32::saturating_add),
+            speed_mph: (speed * (60.0 * 3600.0 / (8.0 * 5280.0)) + 0.5) as u32,
+            wind_mph: (weather.wind_speed_current * 50.0) as i32,
+            raining: weather.is_raining(),
+            moon_phase: self.events.moon_phase.index(),
+            fishing_power: (self.fishing.fishing_power() + 0.5) as u16,
+        }
+    }
+
+    pub fn is_player_dead(&self) -> bool {
+        !self.player.alive
+    }
+    pub fn respawn_ticks_remaining(&self) -> u32 {
+        u32::from(self.player.respawn_timer)
+    }
+    pub fn last_death_message(&self) -> Option<&str> {
+        self.death_message
+    }
+    pub fn dropped_coins_copper(&self) -> u64 {
+        self.dropped_coins
+    }
+
+    fn drop_death_coins(&mut self) -> u64 {
+        let balance = self.player_copper_balance();
+        let amount = match self.effective_difficulty() {
+            DifficultyMode::Master => balance,
+            DifficultyMode::Expert => balance * 3 / 4,
+            _ => balance / 2,
+        };
+        let drops = loot::split_coins(amount);
+        if self.dropped_items.active_count() + drops.len() > MAX_WORLD_ITEMS
+            || !self.spend_player_copper(amount)
+        {
+            return 0;
+        }
+        for stack in drops {
+            self.dropped_items
+                .spawn(player_center(&self.player), Vec2::new(0.0, -2.0), stack);
+        }
+        amount
     }
 
     fn respawn_player(&mut self) {
@@ -1563,6 +2602,9 @@ impl GameSession {
         if !self.player.alive || self.item_use_cooldown > 0 {
             return false;
         }
+        if ExtraBossKind::from_summon_item(item_id).is_some() {
+            return self.use_consumable(item_id).is_success();
+        }
         let Some(def) = self.item_def(item_id) else {
             return false;
         };
@@ -1642,6 +2684,7 @@ impl GameSession {
             );
             projectile.knockback = def.knockback;
             if let Some(proj) = proj_def {
+                projectile.ai_style = ProjAiStyle::from_u16(proj.ai_style);
                 projectile.width = proj.width;
                 projectile.height = proj.height;
                 projectile.penetrate = proj.penetrate;
@@ -1680,29 +2723,83 @@ impl GameSession {
         self.use_item(stack.item_id, aim)
     }
 
+    fn boss_parts(&self) -> &[BossPart] {
+        if let Some(boss) = &self.active_boss {
+            &boss.parts
+        } else if let Some(boss) = &self.active_extra_boss {
+            &boss.parts
+        } else {
+            &[]
+        }
+    }
+
+    /// NPC slots win ties, followed by stable encounter part indices.
+    fn combat_targets(&self) -> impl Iterator<Item = (CombatTarget, Vec2)> {
+        let npcs = self
+            .npcs
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.active && !n.friendly)
+            .map(|(i, n)| (CombatTarget::Npc(i), n.center()));
+        let parts = self
+            .boss_parts()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_alive() && p.vulnerable)
+            .map(|(i, p)| (CombatTarget::BossPart(i), p.center()));
+        npcs.chain(parts)
+    }
+
+    fn hit_boss_part(&mut self, index: usize, damage: i32, crit: bool) -> bool {
+        let ctx = self.boss_context();
+        let (dealt, part) = if let Some(boss) = &mut self.active_boss {
+            (boss.damage_part(index, damage), boss.parts.get(index))
+        } else if let Some(boss) = &mut self.active_extra_boss {
+            (
+                boss.damage_part_with_context(index, damage, ctx),
+                boss.parts.get(index),
+            )
+        } else {
+            return false;
+        };
+        let Some(part) = part.filter(|_| dealt > 0) else {
+            return false;
+        };
+        let center = part.center();
+        if !part.is_alive() {
+            self.gore
+                .spawn_gore(part.part_id, center, Vec2::new(0.0, -3.0), 1.0, 180, false);
+        }
+        self.dust
+            .spawn_blood_splatter(center, Vec2::ZERO, 5, &mut self.particle_rng);
+        self.enemy_damage_text(center, dealt, crit);
+        true
+    }
+
+    fn enemy_damage_text(&mut self, center: Vec2, damage: i32, crit: bool) {
+        let kind = if crit {
+            CombatTextKind::CritEnemy
+        } else {
+            CombatTextKind::DamageEnemy
+        };
+        self.combat_text.spawn(kind, damage, center);
+        let bin = &mut self.damage_history[(self.tick % 60) as usize];
+        *bin = bin.saturating_add(damage.max(0) as u32);
+    }
+
     fn melee_strike(&mut self, def: &ItemDef) -> bool {
         let center = player_center(&self.player);
         const REACH_SQ: f32 = 64.0 * 64.0;
-        let mut best: Option<(usize, f32)> = None;
-        for (slot, npc) in self.npcs.slots.iter().enumerate() {
-            if !npc.active || npc.friendly {
-                continue;
-            }
-            let npc_center = npc.center();
-            let dx = npc_center.x - center.x;
-            let dy = npc_center.y - center.y;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= REACH_SQ && best.is_none_or(|(_, best_dist)| dist_sq < best_dist) {
-                best = Some((slot, dist_sq));
-            }
-        }
-        let Some((npc_slot, _)) = best else {
+        let nearest = self
+            .combat_targets()
+            .map(|(target, pos)| (target, pos, (pos - center).length_squared()))
+            .filter(|(_, _, dist)| *dist <= REACH_SQ)
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((target, pos, _)) = nearest else {
             return false;
         };
-        let Some(npc) = self.npcs.get(npc_slot).copied() else {
-            return false;
-        };
-        let direction = if npc.center().x < center.x { -1 } else { 1 };
+        let direction = if pos.x < center.x { -1 } else { 1 };
         let request = HitRequest {
             base_damage: def.damage,
             knockback: def.knockback,
@@ -1714,8 +2811,23 @@ impl GameSession {
             variance_roll: 0.0,
             crit_roll: self.combat_rng.range_i32(0, 100) as u8,
         };
+        let npc_slot = match target {
+            CombatTarget::Npc(slot) => slot,
+            CombatTarget::BossPart(index) => {
+                let crit = request.crit_roll < request.crit_chance_pct;
+                return self.hit_boss_part(
+                    index,
+                    if crit {
+                        def.damage.saturating_mul(2)
+                    } else {
+                        def.damage
+                    },
+                    crit,
+                );
+            }
+        };
         let defender = DefenderStats {
-            defense: npc.defense,
+            defense: self.npcs.slots[npc_slot].defense,
             damage_reduction: 0.0,
             knockback_resist: 0.0,
             is_player: false,
@@ -1755,6 +2867,9 @@ impl GameSession {
         let (position, velocity) = resolve_projectile_spawn(center, aim_or_velocity);
         let mut projectile =
             Projectile::new(proj_id, ProjAiStyle::Bullet, 0, position, velocity, damage);
+        if let Some(def) = self.proj_def(proj_id) {
+            projectile.ai_style = ProjAiStyle::from_u16(def.ai_style);
+        }
         projectile.knockback = 4.0;
         projectile.width = 8.0;
         projectile.height = 8.0;
@@ -1792,23 +2907,21 @@ impl GameSession {
         }
 
         let mut owner_positions = Vec::with_capacity(1 + self.npcs.active_count());
-        let mut npc_slots = Vec::with_capacity(self.npcs.active_count());
+        let mut targets = Vec::with_capacity(self.npcs.active_count());
         owner_positions.push(center);
-        for (slot, npc) in self.npcs.slots.iter().enumerate() {
-            if npc.active {
-                owner_positions.push(npc.center());
-                npc_slots.push(slot);
-            }
+        for (target, pos) in self.combat_targets() {
+            owner_positions.push(pos);
+            targets.push(target);
         }
 
         let hit_events = self.projectiles.step_all(&self.world, &owner_positions);
         for event in hit_events {
-            self.resolve_projectile_event(event, &npc_slots);
+            self.resolve_projectile_event(event, &targets);
         }
     }
 
     fn hit_player(&mut self, damage: i32) {
-        if !self.player.alive || damage <= 0 {
+        if !self.player.alive || damage <= 0 || self.journey_powers().godmode {
             return;
         }
         let request = HitRequest {
@@ -1822,11 +2935,11 @@ impl GameSession {
             crit_roll: 100,
         };
         let defender = DefenderStats {
-            defense: self.equip_stats.defense,
+            defense: self.equip_stats.defense + self.furniture.area.defense_bonus,
             damage_reduction: self.equip_stats.damage_reduction_percent as f32 / 100.0,
             knockback_resist: 0.0,
             is_player: true,
-            difficulty: self.difficulty,
+            difficulty: self.effective_difficulty(),
             immune_ticks: self.player_immune_ticks,
         };
         if let Some(hit) = resolve_hit(request, defender) {
@@ -1837,7 +2950,7 @@ impl GameSession {
         }
     }
 
-    fn resolve_projectile_event(&mut self, event: ProjectileHitEvent, npc_slots: &[usize]) {
+    fn resolve_projectile_event(&mut self, event: ProjectileHitEvent, targets: &[CombatTarget]) {
         let ProjectileHitKind::EntityHit(entity) = event.kind else {
             return;
         };
@@ -1850,12 +2963,17 @@ impl GameSession {
             }
             return;
         }
-        let Some(&npc_slot) = npc_slots.get(entity - 1) else {
-            return;
-        };
         if !projectile.friendly {
             return;
         }
+        let npc_slot = match targets.get(entity - 1).copied() {
+            Some(CombatTarget::Npc(slot)) => slot,
+            Some(CombatTarget::BossPart(index)) => {
+                self.hit_boss_part(index, projectile.damage, false);
+                return;
+            }
+            None => return,
+        };
         let Some(npc) = self.npcs.get(npc_slot).copied() else {
             return;
         };
@@ -1869,7 +2987,11 @@ impl GameSession {
             knockback: projectile.knockback,
             crit_chance_pct: 0,
             armor_penetration: 0,
-            damage_class: DamageClass::Ranged,
+            damage_class: match projectile.ai_style {
+                ProjAiStyle::MagicBolt => DamageClass::Magic,
+                ProjAiStyle::Minion => DamageClass::Summon,
+                _ => DamageClass::Ranged,
+            },
             hit_direction: direction,
             variance_roll: 0.0,
             crit_roll: 100,
@@ -1902,12 +3024,7 @@ impl GameSession {
         let npc_id = npc.npc_id;
         let friendly = npc.friendly;
         let center = npc.center();
-        let kind = if crit {
-            CombatTextKind::CritEnemy
-        } else {
-            CombatTextKind::DamageEnemy
-        };
-        self.combat_text.spawn(kind, damage, center);
+        let boss = npc.boss;
         if matches!(npc.ai_style, NpcAiStyle::Slime | NpcAiStyle::KingSlime)
             || matches!(npc_id.get(), 59 | 147 | 153)
         {
@@ -1928,8 +3045,16 @@ impl GameSession {
             let velocity = Vec2::new(self.particle_rng.range_f32(-2.0, 2.0), -3.0);
             self.gore
                 .spawn_gore(npc_id.get(), center, velocity, 1.0, 180, false);
+            if !friendly {
+                self.record_enemy_kill(
+                    npc_id,
+                    center,
+                    boss || self.loot_db.boss_by_npc(npc_id).is_some(),
+                );
+            }
             self.spawn_npc_drops(npc_id, center, friendly);
         }
+        self.enemy_damage_text(center, damage, crit);
     }
 
     fn spawn_npc_drops(&mut self, npc_id: tr_core::NpcId, position: Vec2, friendly: bool) {
@@ -2008,9 +3133,10 @@ impl GameSession {
             downed_bosses |= DOWNED_MOON_LORD;
         }
         DropContext {
-            difficulty: self.difficulty,
+            difficulty: self.effective_difficulty(),
             hardmode: progression.is_hardmode(),
             player_luck: PlayerLuck::new()
+                .with_garden_gnome(self.furniture.area.garden_gnome)
                 .with_lantern_night(self.events.lantern_night)
                 .total(),
             biome_flags: 0,
@@ -2022,14 +3148,18 @@ impl GameSession {
         }
     }
 
-    fn drop_boss_loot(&mut self, kind: BossKind, position: Vec2) {
-        let Some(npc_id) = boss_loot_npc_id(kind) else {
-            return;
-        };
+    fn drop_boss_loot(&mut self, npc_id: NpcId, position: Vec2, terraprisma: bool) {
+        self.progression.bestiary.register_kill(npc_id, true);
         let ctx = self.drop_context();
-        let drops = self.loot_db.roll_boss(npc_id, &ctx, &mut self.loot_rng);
+        let mut drops = self.loot_db.roll_boss(npc_id, &ctx, &mut self.loot_rng);
+        if npc_id == loot::NPC_EMPRESS_OF_LIGHT {
+            drops.retain(|stack| stack.item_id != loot::ITEM_TERRAPRISMA);
+            if terraprisma {
+                drops.push(ItemStack::new(loot::ITEM_TERRAPRISMA, 1, 1));
+            }
+        }
         for stack in drops {
-            let _ = self.spawn_dropped_stack(position, Vec2::new(0.0, -2.0), stack);
+            self.spawn_dropped_stack(position, Vec2::new(0.0, -2.0), stack);
         }
     }
 
@@ -2059,41 +3189,71 @@ impl GameSession {
         spawned
     }
 
-    fn step_boss(&mut self) -> Vec<WorldEventNotice> {
-        let center = player_center(&self.player);
-        let target_alive = self.player.alive;
-        let is_day = self.events.day_time;
-        let mut shots: Vec<BossProjectileSpawn> = Vec::new();
-        let mut defeated_loot = None;
-        if let Some(boss) = self.active_boss.as_mut() {
-            shots = boss.step(center, target_alive, is_day, true);
-            // damage_part can finish an encounter between session ticks.
-            if matches!(boss.phase, BossPhase::Defeated) && !self.boss_loot_dropped {
-                let position = boss
-                    .parts
-                    .first()
-                    .map(|part| {
-                        Vec2::new(
-                            part.position.x + part.width * 0.5,
-                            part.position.y + part.height * 0.5,
-                        )
-                    })
-                    .unwrap_or(center);
-                defeated_loot = Some((boss.kind, position));
-            }
-        }
+    fn step_boss(&mut self) {
+        let ctx = self.boss_context();
+        let shots = if let Some(boss) = &mut self.active_boss {
+            boss.step_with_context(ctx)
+        } else if let Some(boss) = &mut self.active_extra_boss {
+            boss.step_with_context(ctx)
+        } else {
+            return;
+        };
         for shot in shots {
             self.spawn_boss_projectile(shot);
         }
-        let Some((kind, position)) = defeated_loot else {
+    }
+
+    fn finish_boss(&mut self) -> Vec<WorldEventNotice> {
+        if self.boss_loot_dropped {
+            return Vec::new();
+        }
+        let (milestone, npc, position, terraprisma) = if let Some(boss) = self
+            .active_boss
+            .as_ref()
+            .filter(|b| b.phase == BossPhase::Defeated)
+        {
+            (
+                boss_milestone(boss.kind),
+                boss_loot_npc_id(boss.kind),
+                boss.parts[0].center(),
+                false,
+            )
+        } else if let Some(boss) = self
+            .active_extra_boss
+            .as_ref()
+            .filter(|b| b.phase == ExtraBossPhase::Defeated)
+        {
+            let milestone = match boss.kind {
+                ExtraBossKind::QueenSlime => BossProgression::QUEEN_SLIME,
+                ExtraBossKind::EmpressOfLight => BossProgression::EMPRESS_OF_LIGHT,
+                ExtraBossKind::DukeFishron => BossProgression::DUKE_FISHRON,
+                ExtraBossKind::Deerclops => BossProgression::DEERCLOPS,
+            };
+            (
+                milestone,
+                Some(boss.kind.npc_id()),
+                boss.parts[0].center(),
+                boss.drops_terraprisma(),
+            )
+        } else {
             return Vec::new();
         };
         self.boss_loot_dropped = true;
-        self.drop_boss_loot(kind, position);
-        let Some(milestone) = boss_milestone(kind) else {
-            return Vec::new();
-        };
+        if let Some(id) = npc {
+            self.drop_boss_loot(id, position, terraprisma);
+        }
         let notices = self.events.defeat_boss(milestone);
+        if milestone == BossProgression::LUNATIC_CULTIST {
+            let expert = matches!(
+                self.effective_difficulty(),
+                DifficultyMode::Expert | DifficultyMode::Master
+            );
+            self.invasions.lunar = Some(LunarEventState::new(
+                expert,
+                self.world.width() as i32,
+                self.world.height() as i32,
+            ));
+        }
         if notices.contains(&WorldEventNotice::HardmodeActivated) {
             let hallow_on_right = self.hardmode_rng.chance(1, 2);
             self.last_hardmode_report = Some(hardmode::trigger_hardmode_v_stripe(
@@ -2108,18 +3268,7 @@ impl GameSession {
     }
 
     fn spawn_boss_projectile(&mut self, shot: BossProjectileSpawn) {
-        let mut projectile = Projectile::new(
-            shot.proj_id,
-            ProjAiStyle::Bullet,
-            // Boss parts live outside owner_positions. Index zero is the player
-            // and the projectile engine skips collisions with its owner.
-            usize::MAX,
-            shot.origin,
-            shot.velocity,
-            shot.damage,
-        );
-        projectile.friendly = false;
-        projectile.hostile = true;
+        let mut projectile = shot.into_projectile();
         if let Some(def) = self.proj_def(shot.proj_id) {
             projectile.width = def.width;
             projectile.height = def.height;
@@ -2511,8 +3660,8 @@ impl LightEmitter for CatalogLightEmitter<'_> {
     }
 }
 
-fn boss_milestone(kind: BossKind) -> Option<BossProgression> {
-    Some(match kind {
+fn boss_milestone(kind: BossKind) -> BossProgression {
+    match kind {
         BossKind::KingSlime => BossProgression::KING_SLIME,
         BossKind::EyeOfCthulhu => BossProgression::EYE_OF_CTHULHU,
         BossKind::EaterOfWorlds | BossKind::BrainOfCthulhu => BossProgression::EVIL_BOSS,
@@ -2527,7 +3676,7 @@ fn boss_milestone(kind: BossKind) -> Option<BossProgression> {
         BossKind::LunaticCultist => BossProgression::LUNATIC_CULTIST,
         BossKind::CelestialPillars => BossProgression::FOUR_PILLARS,
         BossKind::MoonLord => BossProgression::MOON_LORD,
-    })
+    }
 }
 
 fn item_in_shimmer(world: &WorldTiles, position: Vec2) -> bool {
@@ -3037,6 +4186,92 @@ fn max_stack_for_item(item_id: ItemId) -> u16 {
         ITEM_WORK_BENCH => 99,
         _ => 999,
     }
+}
+
+/// Public NPCID to ItemID banner crosswalk. Variants share the family's
+/// banner item. Zero denotes an NPC without a known banner, including bosses.
+/// Numeric identifiers from the public tModLoader NPCID and ItemID tables.
+fn banner_item(id: NpcId) -> Option<ItemId> {
+    #[rustfmt::skip]
+    const ITEMS:&[u16]=&[
+           0, 1683, 1639, 1701,    0,    0, 1641, 2913, 2913, 2913, // 0..9
+           0,    0,    0,    0,    0,    0, 2955,    0,    0,    0, // 10..19
+           0, 1681,    0, 1669, 1664,    0, 1654, 1652, 1656, 1653, // 20..29
+           0, 3451, 1682,    0, 2911,    0,    0,    0,    0, 1627, // 30..39
+        1627, 1627, 1661, 1668, 2987, 2986, 1628, 1632, 1658, 1621, // 40..49
+           0, 2939, 2915, 2985,    0, 1657, 2977, 1633, 1675, 2944, // 50..59
+        1659, 1693, 1638, 1665, 3447, 1680, 1638, 1634,    0, 1618, // 60..69
+           0, 2916,    0, 1655, 1622, 1677,    0, 1620, 1671, 3449, // 70..79
+        3450, 2908, 1699, 1637, 1642, 1630, 1691, 1700, 1700, 1700, // 80..89
+        1700, 1700, 1700, 2923, 2909,    0,    0,    0,    0,    0, // 90..99
+           0, 2905, 1615, 3448, 1695,    0,    0,    0,    0, 1631, // 100..109
+        2973, 2927,    0,    0,    0,    0,    0,    0,    0,    0, // 110..119
+        1629, 2976, 1651,    0,    0,    0,    0,    0,    0,    0, // 120..129
+           0,    0, 1701, 4977,    0,    0,    0, 2937, 2938,    0, // 130..139
+        2962, 1689,    0, 2979, 2954, 2978,    0, 2935, 2959, 2959, // 140..149
+        2933, 2943, 2925, 1688, 3452, 1696, 3446, 1619, 1692, 1692, // 150..159
+           0, 1643, 1648, 1623, 1685, 1685, 1687, 2988, 2907, 1662, // 160..169
+        1674, 1674, 2969, 1635, 1660, 2897, 4976, 1640,    0, 1636, // 170..179
+        1674, 1644, 1645, 2910, 2980, 1684, 1701, 1701, 1701, 1701, // 180..189
+        1639, 1639, 1639, 1639, 1639, 1694, 1694, 2898, 1667, 1667, // 190..199
+        1701, 1681, 1681, 1681, 2981, 1670, 1663,    0,    0,    0, // 200..209
+           0,    0,    0, 3443, 3442, 3444, 3441, 2906, 2912, 2942, // 210..219
+        3594, 2983,    0, 1678, 1646, 1690, 1647,    0,    0, 1676, // 220..229
+           0, 1661, 1661, 1661, 1661, 1661, 1666, 1666, 1623, 1626, // 230..239
+        1626, 1624, 1625, 2934, 2966,    0,    0,    0,    0,    0, // 240..249
+        1616, 2920, 1673, 1679, 1686, 1686, 1650, 1617, 1672, 1649, // 250..259
+           0,    0,    0,    0,    0,    0,    0,    0, 2936, 2970, // 260..269
+        2970, 2970, 2970, 2900, 2900, 2900, 2900, 2930, 2930, 2930, // 270..279
+        2930, 2965, 2965, 2956, 2956, 2914, 2914, 2904, 2917, 2924, // 280..289
+        2958, 2975, 2984, 2974, 3451, 3451, 3451,    0,    0,    0, // 290..299
+           0, 2967,    0,    0, 2932, 2971, 2971, 2971, 2971, 2971, // 300..309
+        2971, 2971, 2971, 2971, 2971, 2929, 2922, 1639, 1639, 1701, // 310..319
+        1701, 1701, 1681, 1681, 1681,    0, 2982,    0,    0, 2931, // 320..329
+        2961, 1701, 1701,    0,    0,    0,    0,    0, 2994, 2994, // 330..339
+        2994, 2963, 2926, 2993,    0,    0,    0, 2919, 2957, 2957, // 340..349
+        2918, 2941, 2921,    0,    0,    0,    0, 1698,    0,    0, // 350..359
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 360..369
+           0,    0,    0,    0,    0,    0,    0,    0,    0, 2901, // 370..379
+        2989, 2945, 2951, 2950,    0, 2949, 2947, 2953, 2946, 2948, // 380..389
+        2952, 2972,    0,    0,    0,    0,    0,    0,    0,    0, // 390..399
+           0,    0, 3421, 3421, 3421, 3425, 3424, 3422, 3422, 3423, // 400..409
+        3423, 3420, 3428, 3428, 3428, 3430, 3429, 3427, 3426, 3431, // 410..419
+        3434, 3433,    0, 3435, 3432, 3440, 3437, 3438, 3436, 3439, // 420..429
+        1701, 1643, 1701, 1701, 1701, 1701, 1701,    0,    0,    0, // 430..439
+           0,    0,    0,    0,    0,    0,    0,    0,    0, 1681, // 440..449
+        1681, 1681, 1681,    0,    0,    0,    0,    0,    0,    0, // 450..459
+        3400, 3395, 3394, 3403, 4970, 4971, 3401, 3402, 3396, 3399, // 460..469
+        4972, 3390,    0, 4973, 4974, 4975,    0, 3397,    0,    0, // 470..479
+        3405, 3406, 3408, 3407,    0,    0,    0,    0,    0, 3409, // 480..489
+        3410,    0,    0,    0, 3393, 3393, 3392, 3392, 3391, 3391, // 490..499
+        3391, 3391, 3391, 3391, 3391, 3391, 3391,    0,    0,    0, // 500..509
+        3412, 3412, 3412, 3411, 3411, 3411,    0,    0,    0,    0, // 510..519
+        3445,    0,    0,    0, 3415, 3415, 3415, 3415, 3416, 3416, // 520..529
+        3419, 3419, 3418, 3417,    0,    0, 4541, 3593,    0,    0, // 530..539
+           0, 3780, 3789, 3790, 3791, 3792, 3793,    0,    0,    0, // 540..549
+           0,    0, 3838, 3838, 3838, 3837, 3837, 3837, 3844, 3844, // 550..559
+        3844, 3845, 3845, 3845,    0,    0, 3839, 3839, 3843, 3843, // 560..569
+        3840, 3840, 3842, 3842, 3841, 3841,    0,    0, 3846,    0, // 570..579
+        3414, 3413, 4969,    0,    0,    0, 4542, 4543,    0,    0, // 580..589
+        1701, 1701,    0,    0,    0,    0,    0,    0,    0,    0, // 590..599
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 600..609
+           0,    0,    0,    0,    0,    0,    0,    0, 4602, 4544, // 610..619
+        4546, 4545, 4545, 4545, 4688,    0,    0,    0, 4687, 1630, // 620..629
+        4966, 4965, 1701,    0, 4968, 4967,    0,    0,    0,    0, // 630..639
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 640..649
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 650..659
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 660..669
+           0,    0,    0,    0,    0,    0, 5352,    0,    0,    0, // 670..679
+           0,    0,    0,    0,    0,    0,    0,    0,    0,    0, // 680..689
+    ];
+    let raw = *ITEMS.get(id.index())?;
+    (raw != 0).then(|| item_id(raw))
+}
+
+fn tile_distance_squared(a: IVec2, b: IVec2) -> u64 {
+    let x = u64::from(a.x.abs_diff(b.x));
+    let y = u64::from(a.y.abs_diff(b.y));
+    (x * x).saturating_add(y * y)
 }
 
 fn player_center(player: &SessionPlayer) -> Vec2 {
