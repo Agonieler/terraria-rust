@@ -10,6 +10,7 @@ pub mod gpu_scene;
 #[cfg(feature = "gpu")]
 pub mod gpu_shell;
 pub mod live_client;
+pub mod mod_bridge;
 pub mod play_ui;
 pub mod renderer;
 pub mod save_bridge;

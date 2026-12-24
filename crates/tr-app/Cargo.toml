@@ -19,6 +19,7 @@ tr-protocol.workspace = true
 tr-sim.workspace = true
 tr-render = { workspace = true, features = [] }
 tr-ui.workspace = true
+tr-mod.workspace = true
 wgpu = { workspace = true, optional = true }
 winit = { version = "0.30", features = ["android-native-activity"], optional = true }
 pollster = { version = "1", optional = true }

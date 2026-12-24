@@ -1867,6 +1867,7 @@ dependencies = [
  "tr-assets",
  "tr-core",
  "tr-format",
+ "tr-mod",
  "tr-protocol",
  "tr-render",
  "tr-sim",
@@ -1901,6 +1902,13 @@ dependencies = [
  "tr-format",
  "tr-protocol",
  "tr-sim",
+]
+
+[[package]]
+name = "tr-mod"
+version = "0.1.0"
+dependencies = [
+ "tr-core",
 ]
 
 [[package]]

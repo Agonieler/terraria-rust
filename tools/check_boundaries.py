@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DOMAIN = {"tr-assets", "tr-format", "tr-protocol", "tr-sim", "tr-render", "tr-ui"}
+DOMAIN = {"tr-assets", "tr-format", "tr-protocol", "tr-sim", "tr-render", "tr-ui", "tr-mod"}
 ALLOWED = {
     "tr-core": set(),
     **{name: {"tr-core"} for name in DOMAIN},

@@ -8,6 +8,7 @@ members = [
     "crates/tr-sim",
     "crates/tr-render",
     "crates/tr-ui",
+    "crates/tr-mod",
     "crates/tr-app",
     "crates/tr-prepare",
     "crates/tr-harness",
@@ -27,6 +28,7 @@ tr-protocol = { path = "crates/tr-protocol" }
 tr-sim = { path = "crates/tr-sim" }
 tr-render = { path = "crates/tr-render" }
 tr-ui = { path = "crates/tr-ui" }
+tr-mod = { path = "crates/tr-mod" }
 wgpu = { version = "26", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 
 [workspace.lints.rust]
