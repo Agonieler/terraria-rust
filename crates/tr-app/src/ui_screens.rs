@@ -1847,10 +1847,30 @@ impl<'a> Ui<'a> {
 }
 
 fn portrait_frame(img: &RgbaImage, id: u16) -> Rect {
-    let frames = tr_core::NpcId::new(id)
-        .map(|id| tr_sim::npc_frames::npc_frame_spec(id).frame_count)
-        .unwrap_or(1);
-    let h = img.height / u32::from(frames.max(1));
+    let known_frames: u8 = match id {
+        24 => 10,
+        38 | 54 | 633 => 25,
+        45 => 3,
+        62 | 327 => 2,
+        74 => 5,
+        82 | 245 => 4,
+        110 | 125 | 126 | 127 => 6,
+        120 => 15,
+        266 | 344 | 370 => 8,
+        369 => 23,
+        439 | 636 => 12,
+        657 => 16,
+        668 => 24,
+        _ => tr_core::NpcId::new(id)
+            .map(|id| tr_sim::npc_frames::npc_frame_spec(id).frame_count)
+            .unwrap_or(1),
+    };
+    let frames = u32::from(known_frames.max(1));
+    let mut h = (img.height / frames).max(1);
+    if frames == 1 && img.width > 0 && img.height > img.width.saturating_mul(2) {
+        let estimated = (img.height / img.width).max(2);
+        h = (img.height / estimated).max(1);
+    }
     Rect::new(0, 0, img.width, h)
 }
 

@@ -468,8 +468,8 @@ pub static ACHIEVEMENTS: &[AchievementDef] = &[
     def(
         "JEEPERS_CREEPERS",
         "Jeepers Creepers",
-        "Defeat the Mourning Wood.",
-        Slayer,
+        "Stumble into a spider cavern in the underground.",
+        Explorer,
         50,
         1,
     ),

@@ -3,8 +3,11 @@
 
 use crate::sim::{checked_catalog, checked_recipes, compare_sessions, invalid, verify_physics};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tr_core::{
     CUR_RELEASE, IVec2, ItemId, NpcId, ProjId, Rect, TILE_COUNT, TileId, VERSION, Vec2, WallId,
@@ -332,6 +335,734 @@ pub fn verify_session(world: &World, catalog: &[u8], recipes: &[u8]) -> io::Resu
     let (catalog, _) = checked_catalog(catalog)?;
     let (book, _) = checked_recipes(recipes)?;
     replay(world, catalog, &book)
+}
+
+// Small deterministic arena for the checks that must also run without a save.
+fn arena() -> GameSession {
+    let mut world = WorldTiles::new(128, 64);
+    for x in 0..128 {
+        world.set_tile(IVec2::new(x, 24), TileId::MIN);
+    }
+    GameSession::from_tiles(world, IVec2::new(32, 23), 24, 40, 56)
+}
+
+fn check_bosses() -> io::Result<String> {
+    use tr_sim::bosses::{BossKind, DifficultyMode, ExtraBossKind};
+
+    // These are session bar expectations. Multipart bars round each part
+    // before summing. A bar can exclude limbs, clones and shields.
+    let baseline = arena();
+    let mut bars = 0;
+    for (difficulty, factor) in [
+        (DifficultyMode::Classic, 1.0),
+        (DifficultyMode::Expert, 1.5),
+        (DifficultyMode::Master, 1.9125),
+    ] {
+        let hp = |base: i32| (base as f32 * factor).round() as i32;
+        let mut check = |session: &GameSession, spawned: bool, name: &str, expected: i32| {
+            let snapshots = session.active_boss_bars();
+            if !spawned
+                || !matches!(snapshots.as_slice(), [bar]
+                if bar.name == name && bar.life == expected && bar.max_life == expected)
+            {
+                return Err(invalid(format!(
+                    "{difficulty:?} {name} expected {expected} HP, spawned={spawned} bars={snapshots:?}"
+                )));
+            }
+            bars += 1;
+            Ok(())
+        };
+        for kind in BossKind::ALL {
+            let mut session = baseline.clone();
+            session.difficulty = difficulty;
+            let expected = match kind {
+                BossKind::KingSlime => hp(2000),
+                BossKind::EyeOfCthulhu => hp(2800),
+                BossKind::EaterOfWorlds => hp(150) + 6 * hp(130) + hp(110),
+                BossKind::BrainOfCthulhu => hp(1000) + 20 * hp(100),
+                BossKind::QueenBee => hp(3400),
+                BossKind::Skeletron => hp(4400),
+                BossKind::WallOfFlesh => hp(8000),
+                BossKind::TheTwins => 2 * hp(20000),
+                BossKind::TheDestroyer => hp(12000),
+                BossKind::SkeletronPrime => hp(28000),
+                BossKind::Plantera => hp(30000),
+                BossKind::Golem | BossKind::LunaticCultist => hp(16000),
+                BossKind::CelestialPillars => hp(10000),
+                BossKind::MoonLord => hp(45000) + 3 * hp(15000),
+            };
+            let spawned = session.spawn_boss(kind);
+            check(&session, spawned, kind.name(), expected)?;
+        }
+        for kind in ExtraBossKind::ALL {
+            let mut session = baseline.clone();
+            session.difficulty = difficulty;
+            let base = match kind {
+                ExtraBossKind::QueenSlime => 18000,
+                ExtraBossKind::DukeFishron => 60000,
+                ExtraBossKind::EmpressOfLight => 70000,
+                ExtraBossKind::Deerclops => 7000,
+            };
+            let spawned = session.spawn_extra_boss(kind);
+            check(&session, spawned, kind.name(), hp(base))?;
+        }
+    }
+    if bars != 57 {
+        return Err(invalid(format!("expected 57 boss bars, got {bars}")));
+    }
+    Ok(format!(
+        "bosses=19 core=15 extra=4 classic=1 expert=1.5 master=1.9125 active_boss_bars={bars}"
+    ))
+}
+
+fn check_invasions() -> io::Result<String> {
+    use tr_sim::invasions::{
+        LunarEventState, MoonEventKind, MoonEventState, NPC_GOBLIN_PEON, NPC_SCARECROW,
+        NPC_ZOMBIE_ELF, PillarKind, StandardInvasion, StandardInvasionKind,
+    };
+    use tr_sim::session::EventBarSnapshot;
+
+    let mut session = arena();
+    let check = |s: &GameSession, name, wave, points, progress| {
+        let expected = EventBarSnapshot {
+            name,
+            wave,
+            points,
+            progress,
+        };
+        let actual = s.active_event_bar();
+        if actual != Some(expected) {
+            return Err(invalid(format!("expected {expected:?}, got {actual:?}")));
+        }
+        Ok(())
+    };
+    let mut army = StandardInvasion::new(StandardInvasionKind::GoblinArmy, 1);
+    army.register_kill(NPC_GOBLIN_PEON, 30);
+    session.invasions.standard = Some(army);
+    check(&session, "Goblin Army", 0, 30, 0.25)?;
+    let army = session.invasions.standard.as_mut().unwrap();
+    if !army.register_kill(NPC_GOBLIN_PEON, 90) || session.active_event_bar().is_some() {
+        return Err(invalid("Goblin Army did not end at 120 points"));
+    }
+    for (kind, name, enemy) in [
+        (MoonEventKind::PumpkinMoon, "Pumpkin Moon", NPC_SCARECROW),
+        (MoonEventKind::FrostMoon, "Frost Moon", NPC_ZOMBIE_ELF),
+    ] {
+        let mut moon = MoonEventState::new(kind);
+        moon.register_kill(enemy, 60);
+        session.invasions.moon = Some(moon);
+        check(&session, name, 2, 60, 0.5)?;
+        session.invasions.moon.as_mut().unwrap().tick(true);
+        if session.active_event_bar().is_some() {
+            return Err(invalid(format!("{name} still active at dawn")));
+        }
+    }
+
+    session.invasions.lunar = Some(LunarEventState::new(false, 128, 64));
+    // Move to each pillar to exercise nearest-pillar selection.
+    for (kind, name) in [
+        (PillarKind::Solar, "Solar Pillar"),
+        (PillarKind::Vortex, "Vortex Pillar"),
+        (PillarKind::Nebula, "Nebula Pillar"),
+        (PillarKind::Stardust, "Stardust Pillar"),
+    ] {
+        let lunar = session.invasions.lunar.as_mut().unwrap();
+        let p = lunar.pillar(kind).position;
+        session.player.body.position = Vec2::new(p.x as f32 * 16., p.y as f32 * 16.);
+        lunar.hit_shield(kind, 50);
+        if lunar.destroy_pillar(kind) {
+            return Err(invalid(format!("{name} fell before shield break")));
+        }
+        check(&session, name, 0, 50, 0.5)?;
+        let lunar = session.invasions.lunar.as_mut().unwrap();
+        lunar.hit_shield(kind, 50);
+        if !lunar.destroy_pillar(kind) {
+            return Err(invalid(format!("{name} still shielded at 100 kills")));
+        }
+    }
+    check(&session, "Impending Doom", 0, 0, 0.)?;
+    Ok(
+        "goblin_army=120/120 pumpkin_wave=2 frost_wave=2 pillars=4/4 active_event_bar=countdown"
+            .into(),
+    )
+}
+
+fn check_furniture() -> io::Result<String> {
+    use tr_sim::furniture::{BUFF_COZY_FIRE, CAMPFIRE, PYLON_TILE, PylonKind, VaultKind};
+
+    let mut session = arena();
+    let fire = tr_core::BuffId::new(BUFF_COZY_FIRE).unwrap();
+    session
+        .world
+        .set_tile(IVec2::new(36, 23), TileId::new(CAMPFIRE).unwrap());
+    session.step(SessionInput::default());
+    if !session.furniture.area.has_buff(fire) || !session.player.buffs.has_buff(fire) {
+        return Err(invalid("Campfire did not apply Cozy Fire"));
+    }
+    let from = IVec2::new(34, 23);
+    let to = IVec2::new(96, 23);
+    for (kind, pos) in [(PylonKind::Forest, from), (PylonKind::Universal, to)] {
+        session
+            .world
+            .set_tile(pos, TileId::new(PYLON_TILE).unwrap());
+        session
+            .register_pylon(kind, pos)
+            .map_err(|e| invalid(format!("{kind:?} pylon: {e:?}")))?;
+    }
+    session.teleport_between_pylons(from, to).map_err(invalid)?;
+    let body = &session.player.body;
+    if body.position.x + body.width / 2. != to.x as f32 * 16. + 8.
+        || body.position.y + body.height != (to.y + 1) as f32 * 16.
+        || session.furniture.area.has_buff(fire)
+    {
+        return Err(invalid(
+            "incorrect pylon destination or stale campfire area",
+        ));
+    }
+
+    for (i, kind) in VaultKind::ALL.into_iter().enumerate() {
+        let mut stack = ItemStack::new(item(2), i as u16 + 1, 999);
+        session.furniture.storage.deposit(kind, &mut stack);
+        if !stack.is_empty() {
+            return Err(invalid(format!("{kind:?} deposit failed")));
+        }
+    }
+    for (i, kind) in VaultKind::ALL.into_iter().enumerate() {
+        let expected = Some(ItemStack::new(item(2), i as u16 + 1, 999));
+        if session.personal_vault(kind).len() != 40
+            || session.furniture.storage.withdraw_stack(kind, 0) != expected
+            || session.personal_vault(kind).iter().any(Option::is_some)
+        {
+            return Err(invalid(format!("{kind:?} vault contents differ")));
+        }
+    }
+    Ok("campfire=CozyFire teleport=Forest->Universal personal_vaults=4 slots_each=40".into())
+}
+
+fn check_progression() -> io::Result<String> {
+    use tr_sim::achievements::BestiaryUnlockTier;
+    use tr_sim::combat::DifficultyMode;
+
+    let mut session = arena();
+    let slime = vanilla_template(NpcId::new(1).unwrap());
+    let shot = Vec2::new(640., 240.);
+    for kill in 1..=50 {
+        let npc = Npc::new(
+            slime,
+            Vec2::new(
+                shot.x + 4. - slime.width / 2.,
+                shot.y + 4. - slime.height / 2.,
+            ),
+        );
+        session
+            .npcs
+            .spawn(npc)
+            .ok_or_else(|| invalid("slime spawn failed"))?;
+        session.step(SessionInput {
+            use_projectile: Some((ProjId::new(1).unwrap(), shot, 100)),
+            ..Default::default()
+        });
+        let tier = match kill {
+            1..=9 => BestiaryUnlockTier::Portrait,
+            10..=24 => BestiaryUnlockTier::Stats,
+            25..=49 => BestiaryUnlockTier::Drops,
+            _ => BestiaryUnlockTier::ExactDropRates,
+        };
+        let bestiary = &session.progression.bestiary;
+        if bestiary.kills(slime.id) != kill || bestiary.tier(slime.id) != tier {
+            return Err(invalid(format!(
+                "expected {tier:?} at kill {kill}, got {:?}",
+                bestiary.entry(slime.id)
+            )));
+        }
+        let banners = u32::from(kill == 50);
+        if session.progression.banners.banner_count(slime.id) != banners
+            || session.player.inventory.count_item(item(1683)) != banners
+        {
+            return Err(invalid(format!(
+                "expected {banners} slime banners at kill {kill}"
+            )));
+        }
+    }
+
+    session.difficulty = DifficultyMode::Journey;
+    session.player.inventory.slots[20] = Some(ItemStack::new(item(2), 99, 999));
+    let partial = session.journey_research_item(20).map_err(invalid)?;
+    if partial.remaining != 1 || session.journey_duplicate_item(2, 1).is_ok() {
+        return Err(invalid("Dirt research should be incomplete at 99"));
+    }
+    session.player.inventory.slots[20] = Some(ItemStack::new(item(2), 1, 999));
+    let complete = session.journey_research_item(20).map_err(invalid)?;
+    if !complete.just_unlocked
+        || complete.sacrificed != 100
+        || session.player.inventory.slots[20].is_some()
+    {
+        return Err(invalid(
+            "Dirt research did not consume the 100th block and unlock",
+        ));
+    }
+    session.journey_duplicate_item(2, 17).map_err(invalid)?;
+    if session.player.inventory.count_item(item(2)) != 17 {
+        return Err(invalid("Journey duplication did not grant 17 blocks"));
+    }
+    let recipes = session.guide_recipes_for_item(23);
+    if !recipes.iter().any(|&index| {
+        session
+            .recipes
+            .recipes()
+            .get(index)
+            .is_some_and(|r| r.output_item == item(8) && r.output_count == 3)
+    }) {
+        return Err(invalid("Guide lookup for Gel missing three-Torch recipe"));
+    }
+    session.journey_set_time(true, 27000.).map_err(invalid)?;
+    let info = session.info_readout();
+    if info.time_text != "12:00 PM"
+        || info.layer_name != "Surface"
+        || info.compass_feet != -64
+        || info.depth_feet != -4
+        || info.nearby_enemies != 0
+        || info.dps == 0
+    {
+        return Err(invalid(format!("unexpected InfoReadout {info:?}")));
+    }
+    Ok(format!(
+        "bestiary=ExactDropRates kills=50 banners=1 research=100 duplicated=17 guide=Torch info_readout={info:?}"
+    ))
+}
+
+fn check_sync() -> io::Result<String> {
+    use tr_core::Color;
+    use tr_protocol::multiplayer_sync::*;
+    use tr_protocol::packet::NetworkText;
+
+    // Numeric and string combat text have separate wire IDs. Exercise both
+    // directions of module 1 even though they share ID 82.
+    let color = Color::rgb(241, 128, 72);
+    let packets = [
+        SyncPacket::TileEdit(TileEdit {
+            action: 1,
+            tile_x: 456,
+            tile_y: 123,
+            var1: 597,
+            var2: 3,
+        }),
+        SyncPacket::NpcUpdate(NpcUpdate {
+            npc_slot: 3,
+            pos_x: 512.,
+            pos_y: 240.,
+            vel_x: -1.5,
+            vel_y: 0.25,
+            target: 2,
+            flags1: NPC_FLAG_LIFE_16,
+            flags2: NPC_FLAG_RELEASE_OWNER,
+            ai: [1., 0., -2., 3.],
+            npc_net_id: 4,
+            life: Some(2750),
+            release_owner: Some(2),
+        }),
+        SyncPacket::ProjectileUpdate(ProjectileUpdate {
+            proj_id: 147,
+            pos_x: 99.,
+            pos_y: 201.5,
+            vel_x: 2.,
+            vel_y: -3.,
+            owner: 2,
+            proj_type: 933,
+            flags1: PROJ_FLAG_BANNER_ID | PROJ_FLAG_DAMAGE,
+            flags2: PROJ_FLAG_KNOCKBACK | PROJ_FLAG_ORIGINAL_DAMAGE | PROJ_FLAG_UUID,
+            ai: [1.5, -1., 0.],
+            banner_id: Some(1),
+            damage: Some(211),
+            knockback: Some(4.5),
+            original_damage: Some(190),
+            uuid: Some(321),
+        }),
+        SyncPacket::NpcStrike(NpcStrike {
+            npc_slot: 3,
+            damage: 50,
+            knockback: 2.5,
+            hit_direction: 1,
+            crit: true,
+        }),
+        SyncPacket::ProjectileDestroy(ProjectileDestroy {
+            proj_id: 147,
+            owner: 2,
+        }),
+        SyncPacket::ChestItemSync(ChestItemSync {
+            chest_id: 301,
+            slot: 39,
+            stack: 10,
+            prefix: 0,
+            item_id: 23,
+        }),
+        SyncPacket::ActiveChestSync(ActiveChestSync {
+            chest_id: 301,
+            chest_x: 456,
+            chest_y: 123,
+            name: Some("Gel".into()),
+        }),
+        SyncPacket::CombatTextNumber(CombatTextNumber {
+            pos_x: 511.,
+            pos_y: 210.,
+            color,
+            value: 50,
+        }),
+        SyncPacket::NetModuleChat(NetModuleChat::ClientToServer {
+            command: "Say".into(),
+            text: "Hello!".into(),
+        }),
+        SyncPacket::NetModuleChat(NetModuleChat::ServerToClient {
+            author_player_id: 2,
+            text: NetworkText::literal("Hello!"),
+            color,
+        }),
+        SyncPacket::StatusText(StatusText {
+            max_width: 320,
+            color,
+            text: "Online".into(),
+        }),
+        SyncPacket::PlayerHurtV2(PlayerHurtV2 {
+            player_id: 2,
+            death_reason_flags: 1,
+            reason_text: None,
+            damage: 17,
+            hit_direction: 1,
+            flags: 3,
+            cooldown_counter: -1,
+        }),
+        SyncPacket::PlayerDeathV2(PlayerDeathV2 {
+            player_id: 2,
+            death_reason_flags: DEATH_REASON_TEXT_FLAG,
+            reason_text: Some("Slime".into()),
+            damage: 112,
+            hit_direction: 2,
+            flags: 1,
+            cooldown_counter: 5,
+        }),
+        SyncPacket::CombatTextString(CombatTextString {
+            pos_x: 81.,
+            pos_y: 17.5,
+            color,
+            text: "Hit!".into(),
+        }),
+    ];
+    let ids = [17, 23, 27, 28, 29, 32, 33, 81, 82, 82, 107, 117, 118, 119];
+    let mut bytes = 0;
+    for (expected_id, packet) in ids.into_iter().zip(&packets) {
+        let frame = packet.encode_frame();
+        let (wire, len) = decode_frame(&frame)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| invalid(format!("truncated frame {expected_id}")))?;
+        if wire.id.get() != expected_id || len != frame.len() {
+            return Err(invalid(format!(
+                "incorrect frame header for packet {expected_id}"
+            )));
+        }
+        let decoded = SyncPacket::decode(expected_id, wire.payload)
+            .map_err(|e| invalid(format!("packet {expected_id}: {e}")))?
+            .ok_or_else(|| invalid(format!("unhandled packet {expected_id}")))?;
+        if decoded != *packet || decoded.encode_frame() != frame {
+            return Err(invalid(format!("packet {expected_id} round-trip mismatch")));
+        }
+        bytes += len;
+    }
+    Ok(format!(
+        "types=13/13 frames={} chat_directions=2 bytes={bytes}",
+        packets.len()
+    ))
+}
+
+// The harness has no UI or asset dependency. Run the owning workspace
+// tools offline, using the workspace we were built from, never a manifest
+// discovered relative to the user's world or Content directory.
+fn workspace_cargo(subcommand: &str) -> Command {
+    let mut command = Command::new(env!("CARGO"));
+    command.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        subcommand,
+        "--offline",
+        "--locked",
+        "--quiet",
+    ]);
+    command
+}
+
+fn run_workspace(command: &mut Command) -> io::Result<String> {
+    let output = command
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("starting {command:?}: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failures = stdout
+            .split_once("failures:")
+            .map_or(stdout.as_ref(), |(_, tail)| tail);
+        return Err(invalid(format!("{} {failures} {stderr}", output.status)));
+    }
+    Ok(stdout.into_owned())
+}
+
+// Both the public UI probe and tr-prepare need private, disposable output.
+fn in_scratch<T>(label: &str, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let dir = std::env::temp_dir().join(format!("tr-harness-{label}-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let result = run(&dir);
+    fs::remove_dir_all(dir)?;
+    result
+}
+
+// The UI suite checks the named palette entries but only samples the fallback
+// range. Exercise all 25 values in a standalone consumer of the public API.
+// Only build artifacts go to scratch. No generated crate or edited manifest.
+fn ui_metrics(dir: &Path) -> io::Result<String> {
+    const PROBE: &str = r#"
+        #![forbid(unsafe_code)]
+        use tr_ui::{achievements_ui::AchievementsUiState, settings::SettingsTab, tooltip::rarity_color};
+
+        fn main() {
+            let achievements = AchievementsUiState::catalog().len();
+            let tabs = SettingsTab::ALL.len();
+            assert!(achievements >= 104, "{achievements} achievements");
+            assert_eq!(tabs, 6);
+            let palette = [
+                0xff2800, 0xff00ff, 0xffaf00,
+                0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff,
+                0x828282, 0xffffff, 0x9696ff, 0x96ff96, 0xffc896, 0xff9696, 0xff96ff,
+                0xd2a0ff, 0x96ff0a, 0xffff0a, 0x05c8ff, 0xff2864, 0xb428ff,
+            ];
+            for rarity in -13..=11 {
+                let c = rarity_color(rarity);
+                let rgb = u32::from_be_bytes([0, c.r, c.g, c.b]);
+                assert_eq!((rgb, c.a), (palette[(rarity + 13) as usize], 255), "rarity {rarity}");
+            }
+            println!("achievements={achievements} settings_tabs={tabs} tooltip_rarities=-13..=11");
+        }
+    "#;
+    run_workspace(
+        workspace_cargo("build")
+            .args(["-p", "tr-ui", "-p", "tr-core", "--target-dir"])
+            .arg(dir),
+    )?;
+    let probe = dir.join(format!("ui-metrics{}", std::env::consts::EXE_SUFFIX));
+    let mut compiler = Command::new("rustc")
+        .current_dir(dir)
+        .args([
+            "--edition=2024",
+            "--crate-name",
+            "ui_metrics",
+            "-L",
+            "dependency=debug",
+            "--extern",
+            "tr_ui=debug/libtr_ui.rlib",
+            "-",
+            "-o",
+        ])
+        .arg(&probe)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    compiler.stdin.take().unwrap().write_all(PROBE.as_bytes())?;
+    let build = compiler.wait_with_output()?;
+    if !build.status.success() {
+        return Err(invalid(String::from_utf8_lossy(&build.stderr)));
+    }
+    run_workspace(&mut Command::new(probe))
+}
+
+fn check_ui() -> io::Result<String> {
+    let output = run_workspace(workspace_cargo("test").args([
+        "-p", "tr-ui", "--lib", "--", "--format", "pretty", "--color", "never",
+    ]))?;
+    // Successful cargo exit alone also allows an empty or filtered suite.
+    let passed: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+        .collect();
+    for required in [
+        "bestiary_ui::tests::filters_toggle_and_match_category_flags",
+        "bestiary_ui::tests::sorting_is_monotonic_for_every_key_and_direction",
+        "journey_ui::tests::personal_power_toggles_and_spawn_rate_clamping",
+        "journey_ui::tests::difficulty_presets_multipliers_and_slider_snapping",
+        "tooltip::tests::rarity_colors_match_vanilla_palette",
+        "tooltip::tests::master_and_expert_rarities_animate_deterministically",
+        "settings::tests::tabs_and_display_options_cycle_in_order",
+        "menus::tests::character_creation_validation_and_flow",
+        "menus::tests::world_creation_validation_and_evil_resolution",
+    ] {
+        if !passed.contains(&required) {
+            return Err(invalid(format!("missing passing tr-ui test {required}")));
+        }
+    }
+    let metrics = in_scratch("ui", ui_metrics)?;
+    Ok(format!(
+        "tests={} {} bestiary=filters+sort journey=powers validation=CharacterCreate+WorldCreate",
+        passed.len(),
+        metrics.trim()
+    ))
+}
+
+fn check_fonts(content: &Path) -> io::Result<String> {
+    let fonts = content.join("Fonts").canonicalize()?;
+    let mut count = 0;
+    for entry in fs::read_dir(&fonts)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xnb"))
+        {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(invalid("no Fonts/*.xnb files"));
+    }
+
+    // Pass only Fonts to the real XNB decoder. tr-prepare always publishes
+    // metadata, so isolate it from the user's prepared manifest and discard it.
+    let output = in_scratch("fonts", |scratch| {
+        run_workspace(
+            workspace_cargo("run")
+                .args(["-p", "tr-prepare", "--", "--verify-all", "--content-dir"])
+                .arg(&fonts)
+                .arg("--out-dir")
+                .arg(scratch.join(".local")),
+        )
+    })?;
+    let metrics = output.lines().next().unwrap_or_default();
+    for expected in [
+        format!("fonts={count}"),
+        format!("total={count}"),
+        "failures=0".into(),
+    ] {
+        if !metrics.split_whitespace().any(|value| value == expected) {
+            return Err(invalid(format!("expected {expected}, got {metrics:?}")));
+        }
+    }
+    Ok(format!("decoded={count}/{count} directory={fonts:?}"))
+}
+
+fn checked_world(bytes: &[u8]) -> io::Result<(World, String)> {
+    let world = World::decode(bytes)?;
+    let encoded = world.encode()?;
+    if let Some(diff) = crate::format::first_difference(bytes, &encoded, &world.offsets) {
+        return Err(invalid(diff.to_string()));
+    }
+    let metrics = format!("bytes={} identical=true {}", bytes.len(), identity(&world));
+    Ok((world, metrics))
+}
+
+#[derive(Default)]
+struct Report {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    text: String,
+}
+
+impl Report {
+    fn record<T>(&mut self, name: &str, result: io::Result<(T, String)>) -> Option<T> {
+        let (status, detail, value) = match result {
+            Ok((value, detail)) => {
+                self.passed += 1;
+                ("PASS", detail, Some(value))
+            }
+            Err(error) => {
+                self.failed += 1;
+                ("FAIL", error.to_string(), None)
+            }
+        };
+        self.text.push_str(&format!(
+            "{status} {name} {}\n",
+            detail.trim().replace(['\n', '\r'], " ")
+        ));
+        value
+    }
+
+    fn check(&mut self, name: &str, result: io::Result<String>) {
+        self.record(name, result.map(|metrics| ((), metrics)));
+    }
+
+    fn skip(&mut self, name: &str, reason: &str) {
+        self.skipped += 1;
+        self.text.push_str(&format!("SKIP {name} {reason}\n"));
+    }
+}
+
+/// Run all independent checks even after a failure. Only the replay depends on
+/// the three decoded fixtures. Write the complete report before returning errors.
+pub fn verify_full_vanilla(
+    world: &Path,
+    catalog: &Path,
+    recipes: &Path,
+    content: Option<&Path>,
+    mut output: impl Write,
+) -> io::Result<()> {
+    writeln!(
+        output,
+        "Terraria {VERSION} release {CUR_RELEASE} | verify-full-vanilla"
+    )?;
+    writeln!(
+        output,
+        "world={world:?} catalog={catalog:?} recipes={recipes:?}"
+    )?;
+    let mut report = Report::default();
+    let world = report.record(
+        "world",
+        fs::read(world).and_then(|bytes| checked_world(&bytes)),
+    );
+    let catalog = report.record("catalog", fs::read(catalog).and_then(|bytes| {
+        let (c, _) = checked_catalog(&bytes)?;
+        let metrics = format!("tiles={} walls={} items={} npcs={} projectiles={} buffs={} bytes={} identical=true",
+            c.tiles.len(), c.walls.len(), c.items.len(), c.npcs.len(), c.projectiles.len(), c.buffs.len(), bytes.len());
+        Ok((c, metrics))
+    }));
+    let book = report.record(
+        "recipes",
+        fs::read(recipes).and_then(|bytes| {
+            let (book, _) = checked_recipes(&bytes)?;
+            let metrics = format!(
+                "recipes={} groups={} bytes={} identical=true",
+                book.recipes().len(),
+                book.groups().len(),
+                bytes.len()
+            );
+            Ok((book, metrics))
+        }),
+    );
+    if let (Some(world), Some(catalog), Some(book)) = (world, catalog, book) {
+        report.check(
+            "session",
+            replay(&world, catalog, &book)
+                .map(|_| "ticks=180/180 rust_runs=2 identical=true".into()),
+        );
+    } else {
+        report.skip("session", "requires passing world, catalog and recipes");
+    }
+    report.check("bosses", check_bosses());
+    report.check("invasions", check_invasions());
+    report.check("furniture", check_furniture());
+    report.check("progression", check_progression());
+    report.check("multiplayer_sync", check_sync());
+    report.check("tr_ui", check_ui());
+    if let Some(dir) = content {
+        report.check("fonts", check_fonts(dir));
+    } else {
+        report.skip("fonts", "--content omitted");
+    }
+    write!(output, "{}", report.text)?;
+    writeln!(
+        output,
+        "SUMMARY passed={} failed={} skipped={}",
+        report.passed, report.failed, report.skipped
+    )?;
+    if report.failed > 0 {
+        return Err(invalid(format!(
+            "{} verification checks failed",
+            report.failed
+        )));
+    }
+    Ok(())
 }
 
 // tr-protocol validates the entire RFC 1951 stream when constructing a
@@ -891,6 +1622,38 @@ pub fn verify_live_tiles(endpoint: &str, world: &World) -> io::Result<String> {
 mod tests {
     use super::*;
     use tr_format::world::{Footer, SECTIONS, TileIds, WorldHeader};
+
+    #[test]
+    fn offline_encounters_check_all_difficulties_and_event_bars() {
+        assert!(check_bosses().unwrap().contains("active_boss_bars=57"));
+        assert!(check_invasions().unwrap().contains("pillars=4/4"));
+    }
+
+    #[test]
+    fn offline_furniture_and_progression_use_session_state() {
+        assert!(check_furniture().unwrap().contains("personal_vaults=4"));
+        assert!(check_progression().unwrap().contains("banners=1"));
+    }
+
+    #[test]
+    fn offline_sync_checks_every_wire_id_and_both_chat_directions() {
+        assert!(check_sync().unwrap().contains("types=13/13 frames=14"));
+    }
+
+    #[test]
+    fn offline_ui_checks_all_required_screen_tests() {
+        let report = check_ui().unwrap();
+        assert!(report.contains("tooltip_rarities=-13..=11"));
+        assert!(report.contains("settings_tabs=6"));
+    }
+
+    #[test]
+    fn full_world_check_rejects_truncated_records() {
+        let mut data = flat_world().encode().unwrap();
+        assert_eq!(checked_world(&data).unwrap().0, flat_world());
+        data.pop();
+        assert!(checked_world(&data).is_err());
+    }
 
     fn world(width: i32, height: i32) -> World {
         let header = WorldHeader {

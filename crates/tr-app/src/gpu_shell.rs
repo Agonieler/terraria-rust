@@ -9,7 +9,7 @@ use crate::{
     live_client::{LiveClient, LiveClientConfig, RemotePlayer},
     play_ui::{PlayRequest, PlayUi, touch_layout},
     save_bridge::{apply_session_to_world, player_to_session, session_to_player, world_to_session},
-    save_manager::{self, ProfilePaths},
+    save_manager::{self, SaveManager},
     texture_cache::TextureCache,
 };
 use std::{
@@ -22,21 +22,23 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tr_core::{IVec2, NpcId, Rect, TILE_COUNT, Vec2};
+use tr_core::{Color, IVec2, MessageId, NpcId, Rect, TILE_COUNT, Vec2};
 use tr_format::{
-    player::{EquippedItem, PlayerFile},
+    player::{EquipmentItem, EquippedItem, PlayerFile},
     world::{Chest, ChestSlot, Footer, SECTIONS, TileRun, World, WorldHeader},
 };
 use tr_protocol::{
     frame::{decode_frame, encode_frame},
-    packet::{CONNECT_VERSION, PacketMessage as Message},
+    packet::{BinaryWriter, CONNECT_VERSION, PacketMessage as Message},
 };
 use tr_render::{atlas::CompiledFrame, gpu::WgpuRenderer, software::RgbaImage};
 use tr_sim::{
     catalog::GameCatalog,
+    combat::DifficultyMode,
     events::MoonPhase,
     inventory::ItemStack,
     npc::{Npc, vanilla_template},
+    particles::CombatTextKind,
     recipes::VanillaRecipeBook,
     session::{ChestData, GameSession},
     tiles::{TileCell, WorldTiles},
@@ -44,7 +46,7 @@ use tr_sim::{
 };
 use tr_ui::{
     MapMode, Touch,
-    menus::{AppScreen, MenuInput},
+    menus::{AppScreen, MenuInput, MultiplayerMode, SaveTarget},
 };
 use winit::{
     application::ApplicationHandler,
@@ -240,6 +242,7 @@ fn update_world(session: &GameSession, world: &mut World) -> Result<(), String> 
                 slots: vec![ChestSlot::default(); source.items.len()],
             });
         }
+        world.chests[i].name.clone_from(&source.name);
         let slots = &mut world.chests[i].slots;
         for (index, item) in source.items.iter().enumerate() {
             if index >= slots.len() {
@@ -264,6 +267,101 @@ fn update_world(session: &GameSession, world: &mut World) -> Result<(), String> 
     Ok(())
 }
 
+fn profile(config: &PlayConfig) -> SaveManager {
+    #[cfg(target_os = "android")]
+    let mut mgr = SaveManager::from_root(config.content_dir.parent().unwrap_or(Path::new(".")));
+    #[cfg(not(target_os = "android"))]
+    let mut mgr = SaveManager::default_platform();
+    for (file, dir) in [
+        (&config.player_path, &mut mgr.paths.players_dir),
+        (&config.world_path, &mut mgr.paths.worlds_dir),
+    ] {
+        if let Some(parent) = file.as_deref().and_then(Path::parent) {
+            *dir = if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_owned()
+            };
+        }
+    }
+    mgr
+}
+
+fn load_world_session(world: &World, catalog: Option<GameCatalog>) -> Result<GameSession, String> {
+    let mut session = world_to_session(world, catalog)?;
+    if !session.world.in_bounds(session.player.spawn) {
+        return Err("spawn outside world".into());
+    }
+    session.difficulty = match world.header.game_mode {
+        1 => DifficultyMode::Expert,
+        2 => DifficultyMode::Master,
+        3 => DifficultyMode::Journey,
+        _ => DifficultyMode::Classic,
+    };
+    for npc in &world.npcs.town {
+        let Some(id) = u16::try_from(npc.id)
+            .ok()
+            .and_then(|id| NpcId::new(id).ok())
+        else {
+            continue;
+        };
+        let [x, y] = npc.position;
+        if x.is_finite() && y.is_finite() {
+            let mut template = vanilla_template(id);
+            template.friendly = true;
+            if let Some(slot) = session.npcs.spawn(Npc::new(template, Vec2::new(x, y)))
+                && !npc.homeless
+            {
+                let _ = session.assign_npc_home(slot, IVec2::new(npc.home[0], npc.home[1]));
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn equip_player(session: &mut GameSession, file: &PlayerFile, header: &WorldHeader) {
+    session.player = player_to_session(file, session.player.spawn);
+    let up = &mut session.upgrades;
+    up.life_crystals = ((file.stats.max_life.clamp(100, 400) - 100) / 20) as u32;
+    up.life_fruits = ((file.stats.max_life.clamp(400, 500) - 400) / 5) as u32;
+    up.mana_crystals = ((file.stats.max_mana.clamp(20, 200) - 20) / 20) as u32;
+    up.demon_heart = file.stats.demon_heart;
+    up.artisan_loaf = file.stats.artisan_loaf;
+    up.vital_crystal = file.stats.vital_crystal;
+    up.aegis_fruit = file.stats.aegis_fruit;
+    up.arcane_crystal = file.stats.arcane_crystal;
+    up.ambrosia = file.stats.ambrosia;
+    session.furniture.bed.spawn_point = file
+        .spawn_points
+        .iter()
+        .find(|p| p.world_id == header.id && p.world_name == header.name)
+        .map(|p| IVec2::new(p.x, p.y))
+        .filter(|&p| session.world.in_bounds(p));
+}
+
+fn load_gear(ui: &mut PlayUi, file: &PlayerFile) {
+    fn stack(item: EquipmentItem) -> Option<ItemStack> {
+        let id = tr_core::ItemId::new(item.item_id.try_into().ok()?).ok()?;
+        if id.get() == 0 {
+            return None;
+        }
+        let mut stack = ItemStack::new(id, 1, 1);
+        if item.prefix != 0 {
+            stack.prefix = tr_core::PrefixId::new(item.prefix).ok();
+        }
+        Some(stack)
+    }
+    for (i, slot) in file.equipment.iter().enumerate() {
+        ui.gear[i] = stack(slot.item);
+        ui.gear_dyes[i] = stack(slot.dye);
+    }
+}
+
+fn load_player_file(path: PathBuf) -> Result<(PathBuf, PlayerFile), String> {
+    let file = SaveManager::load_player(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, file))
+}
+
 struct PlaySession {
     driver: GameDriver,
     header: WorldHeader,
@@ -273,25 +371,20 @@ struct PlaySession {
     local_world: Option<(PathBuf, World)>,
     player: Option<(PathBuf, PlayerFile)>,
     local_slot: Option<u8>,
-    #[cfg(target_os = "android")]
-    profile_root: PathBuf,
+    saves: SaveManager,
 }
 
 impl PlaySession {
-    fn load(config: &PlayConfig) -> Result<Self, String> {
+    fn load(config: &PlayConfig, saves: SaveManager) -> Result<Self, String> {
         config.validate()?;
-        if !config.content_dir.join("Images").is_dir() {
-            return Err(format!(
-                "missing Images directory under {}",
-                config.content_dir.display()
-            ));
-        }
+        let validation = save_manager::validate_content_dir(&config.content_dir);
+
         // Live TileSection framing needs the release-specific importance table.
         let prepared = Path::new(".local/prepared/catalog.trcat");
         let catalog = config
             .catalog_path
             .as_deref()
-            .or_else(|| (config.connect_host.is_some() && prepared.is_file()).then_some(prepared))
+            .or_else(|| (!cfg!(test) && prepared.is_file()).then_some(prepared))
             .map(|path| {
                 GameCatalog::from_bytes(&read(path)?)
                     .map_err(|e| format!("{}: {e}", path.display()))
@@ -300,6 +393,7 @@ impl PlaySession {
         let local_world = config
             .world_path
             .as_ref()
+            .filter(|_| validation.valid)
             .map(|path| {
                 save_manager::load_world(path)
                     .map(|world| (path.clone(), world))
@@ -307,26 +401,9 @@ impl PlaySession {
             })
             .transpose()?;
         let (mut session, header) = if let Some((_, world)) = &local_world {
-            let mut session = world_to_session(world, catalog)?;
-            if !session.world.in_bounds(session.player.spawn) {
-                return Err("spawn outside world".into());
-            }
-            for npc in &world.npcs.town {
-                let Some(id) = u16::try_from(npc.id)
-                    .ok()
-                    .and_then(|id| NpcId::new(id).ok())
-                else {
-                    continue;
-                };
-                let [x, y] = npc.position;
-                if x.is_finite() && y.is_finite() {
-                    let mut template = vanilla_template(id);
-                    template.friendly = true;
-                    session.npcs.spawn(Npc::new(template, Vec2::new(x, y)));
-                }
-            }
+            let session = load_world_session(world, catalog)?;
             (session, world.header.clone())
-        } else if let Some(host) = &config.connect_host {
+        } else if !validation.valid || config.connect_host.is_some() || config.start_in_menu {
             // No local world generation or simulation during the handshake.
             let mut session =
                 GameSession::from_tiles(WorldTiles::new(100, 80), IVec2::new(50, 32), 36, 48, 70);
@@ -334,7 +411,7 @@ impl PlaySession {
             (
                 session,
                 WorldHeader {
-                    name: host.clone(),
+                    name: config.connect_host.clone().unwrap_or_default(),
                     width: 100,
                     height: 80,
                     surface: 36.,
@@ -353,14 +430,15 @@ impl PlaySession {
             }
             (session, header)
         };
-        let player = if let Some(path) = &config.player_path
+        let player = if validation.valid
+            && let Some(path) = &config.player_path
             && path
                 .try_exists()
                 .map_err(|e| format!("{}: {e}", path.display()))?
         {
             let file =
                 save_manager::load_player(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            session.player = player_to_session(&file, session.player.spawn);
+            equip_player(&mut session, &file, &header);
             Some((path.clone(), file))
         } else {
             None
@@ -375,22 +453,39 @@ impl PlaySession {
         driver.set_zoom(config.zoom);
         driver.touch.set_layout(touch_layout(driver.viewport));
         driver.ui.touch = driver.touch.clone();
-        load_bindings(&mut driver, &config.content_dir);
+        if validation.valid {
+            load_bindings(&mut driver, &config.content_dir);
+        }
         let mut ui = PlayUi::new(&driver.session);
-        if config.start_in_menu {
+        if let Some((_, file)) = &player {
+            load_gear(&mut ui, file);
+        }
+        ui.set_world_name(&header.name);
+        if !validation.valid {
+            ui.set_screen(AppScreen::ContentOnboarding);
+            ui.menu.onboarding.selected_path = Some(config.content_dir.clone());
+            ui.menu.last_error = Some(format!("Missing {}", validation.missing.join(", ")));
+            driver.paused = true;
+        } else if let Some(address) = &config.connect_host {
+            ui.set_screen(AppScreen::MultiplayerConnect);
+            ui.menu.multiplayer_mode = Some(MultiplayerMode::JoinViaIp);
+            if let Some((host, port)) = address.rsplit_once(':') {
+                ui.menu.multiplayer.host = host.to_owned();
+                ui.menu.multiplayer.port =
+                    port.parse().map_err(|e| format!("Invalid port: {e}"))?;
+            }
+            ui.menu.multiplayer.status_message = format!("Connecting to {address}...");
+            driver.paused = true;
+        } else if config.start_in_menu {
             ui.show_title(&mut driver, &header.name);
         }
+        ui.sync_saves(&saves);
         Ok(Self {
             ui,
             player,
             local_world,
             local_slot: None,
-            #[cfg(target_os = "android")]
-            profile_root: config
-                .content_dir
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_owned(),
+            saves,
             driver,
             header,
             compiler: GpuSceneCompiler::new(),
@@ -409,11 +504,8 @@ impl PlaySession {
         } else if explicit && self.local_slot.is_none() {
             let mut world = generated_template(&self.header, session.catalog());
             update_world(session, &mut world)?;
-            #[cfg(not(target_os = "android"))]
-            let profile = ProfilePaths::default_platform();
-            #[cfg(target_os = "android")]
-            let profile = ProfilePaths::from_root(self.profile_root.clone());
-            let path = profile
+            let path = self
+                .saves
                 .save_world_atomic(&world, &format!("New world-{}", self.header.seed))
                 .map_err(|e| format!("saving generated world: {e}"))?;
             eprintln!("Saved {}", path.display());
@@ -421,21 +513,58 @@ impl PlaySession {
         if let Some((path, template)) = &self.player {
             let mut file = session_to_player(&session.player, template);
             let bag = &session.player.inventory;
-            for (slot, item) in file
-                .active_loadout
+            let equipped = |item: Option<ItemStack>| {
+                item.map_or_else(EquippedItem::default, |i| EquippedItem {
+                    item_id: i.item_id.get().into(),
+                    prefix: i.prefix.map_or(0, |p| p.get()),
+                    favorite: i.favorited,
+                })
+            };
+            let loadout = &mut file.active_loadout;
+            for (slot, item) in loadout
                 .worn
                 .iter_mut()
-                .zip(bag.armor.iter().chain(&bag.accessories))
+                .chain(&mut loadout.vanity)
+                .chain(&mut loadout.dyes)
+                .zip(
+                    bag.armor
+                        .iter()
+                        .chain(&bag.accessories)
+                        .chain(&bag.vanity_armor)
+                        .chain(&bag.vanity_accessories)
+                        .chain(&bag.dye),
+                )
             {
-                *slot = item.map_or_else(EquippedItem::default, |item| EquippedItem {
-                    item_id: item.item_id.get().into(),
-                    prefix: item.prefix.map_or(0, |id| id.get()),
-                    favorite: item.favorited,
-                });
+                *slot = equipped(*item);
+            }
+            let gear = |stack| {
+                let i = equipped(stack);
+                EquipmentItem {
+                    item_id: i.item_id,
+                    prefix: i.prefix,
+                }
+            };
+            for (i, slot) in file.equipment.iter_mut().enumerate() {
+                slot.item = gear(self.ui.gear[i]);
+                slot.dye = gear(self.ui.gear_dyes[i]);
             }
             // PlayerFile::encode encrypts the serialized template exactly once.
             replace_save(path, file.encode())?;
         }
+        Ok(())
+    }
+
+    fn load_pair(
+        &mut self,
+        player_path: Option<PathBuf>,
+        world_path: PathBuf,
+    ) -> Result<(), String> {
+        let player = player_path.map(load_player_file).transpose()?;
+        let world = SaveManager::load_world(&world_path).map_err(|e| e.to_string())?;
+        let session = load_world_session(&world, None)?;
+        self.player = player;
+        self.replace_world(session, world.header.clone());
+        self.local_world = Some((world_path, world));
         Ok(())
     }
 
@@ -444,20 +573,73 @@ impl PlaySession {
         session.catalog = old.session.catalog.take();
         session.recipes = std::mem::take(&mut old.session.recipes);
         if let Some((_, file)) = &self.player {
-            session.player = player_to_session(file, session.player.spawn);
+            equip_player(&mut session, file, &header);
         }
         let mut driver = GameDriver::with_viewport(session, old.viewport);
         driver.set_zoom(old.camera.zoom);
+        driver.ui.settings = old.ui.settings.clone();
         driver.audio = old.audio.clone();
         driver.set_audio_bindings(*old.audio_bindings());
         driver.touch.set_layout(touch_layout(driver.viewport));
         driver.ui.touch = driver.touch.clone();
         self.ui.reset_world(&driver.session);
+        self.ui.set_screen(AppScreen::InGame);
+        self.ui.sync_saves(&self.saves);
+        if let Some((path, _)) = &self.player {
+            self.ui.menu.selected_character = self
+                .ui
+                .menu
+                .characters
+                .iter()
+                .position(|c| Path::new(&c.path_hint) == path);
+        }
+        self.ui.set_world_name(&header.name);
+        if let Some((_, file)) = &self.player {
+            load_gear(&mut self.ui, file);
+        }
         self.driver = driver;
         self.header = header;
         self.compiler = GpuSceneCompiler::new();
         self.local_world = None;
         self.local_slot = None;
+    }
+
+    fn drain_live_events(&mut self, npc_slot: Option<i16>) {
+        let Some(client) = &mut self.driver.live_client else {
+            return;
+        };
+        let session = &mut self.driver.session;
+        let plain = std::mem::take(&mut client.state.chat_log);
+        let sync = client.sync_state_mut();
+        // The legacy log also contains a plain copy of each typed line.
+        let mut colored = sync.chat_log.drain(..).peekable();
+        for text in plain {
+            let color = colored
+                .next_if(|line| line.text == text)
+                .map_or(Color::WHITE, |line| line.color);
+            self.ui.push_chat(text, color);
+        }
+        for line in colored {
+            self.ui.push_chat(line.text, line.color);
+        }
+        for text in sync.combat_texts.drain(..) {
+            if let Some(value) = text.value {
+                let pool = &mut session.combat_text;
+                let slot = pool.spawn(CombatTextKind::DamageEnemy, value, text.position());
+                pool.texts_mut()[slot].color = text.color;
+            } else {
+                // The simulation's floating text pool holds numbers only.
+                self.ui.push_chat(text.text, text.color);
+            }
+        }
+        // Apply the snapshot at spawn and one changed slot thereafter.
+        if let Some(slot) = npc_slot {
+            if let Some(remote) = sync.npcs.get(&slot) {
+                sync_npc(session, remote);
+            } else {
+                session.npcs.despawn(slot as usize);
+            }
+        }
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -470,6 +652,15 @@ impl PlaySession {
     }
 
     fn compile(&mut self) -> std::io::Result<CompiledFrame> {
+        if self.ui.screen() != AppScreen::InGame && self.ui.screen() != AppScreen::Pause {
+            return Ok(CompiledFrame::from_draw_list(
+                self.driver.viewport,
+                tr_core::Color::rgb(18, 30, 60),
+                &tr_render::batch::DrawList::new(),
+                |_| 0,
+                None,
+            ));
+        }
         let session = &self.driver.session;
         let clock = &session.events;
         self.header.time = clock.time;
@@ -506,6 +697,10 @@ impl PlaySession {
         }
         if self.driver.ui.inventory.open {
             scene.hud = None;
+        } else if let Some(hud) = &mut scene.hud {
+            // Preserve the GPU hotbar. The overlay owns both resource bars.
+            hud.max_mana = 0;
+            hud.max_life = 0;
         }
         self.compiler.compile_frame(
             &session.world,
@@ -518,22 +713,56 @@ impl PlaySession {
     }
 }
 
+fn sync_npc(session: &mut GameSession, remote: &crate::live_client::SyncedNpc) {
+    let slot = remote.npc_slot as usize;
+    let Some(npc) = session.npcs.get_mut(slot) else {
+        return;
+    };
+    let Some(id) = u16::try_from(remote.npc_net_id)
+        .ok()
+        .and_then(|id| NpcId::new(id).ok())
+    else {
+        return;
+    };
+    if !remote.pos_x.is_finite()
+        || !remote.pos_y.is_finite()
+        || !remote.vel_x.is_finite()
+        || !remote.vel_y.is_finite()
+    {
+        return;
+    }
+    *npc = Npc::new(vanilla_template(id), remote.position());
+    npc.slot = slot;
+    npc.velocity = remote.velocity();
+    npc.ai = remote.ai;
+    if let Some(life) = remote.life {
+        npc.life = life;
+        npc.max_life = npc.max_life.max(life);
+    }
+}
+
 // The worker owns TCP, framing and section decompression. Transfer one full
 // copy at spawn, then only the changed rectangles and player slots.
 enum LiveUpdate {
     Spawn(Box<LiveClient>, u8),
-    Tiles(Rect, Vec<TileCell>),
+    Tiles(Rect, Vec<TileCell>, u64),
+    Event(Message),
     Player(RemotePlayer),
     Time(bool, i32, u8),
 }
 
+struct Outgoing {
+    packets: Vec<Message>,
+    frames: Vec<Vec<u8>>,
+}
+
 struct Connection {
     updates: mpsc::Receiver<Result<LiveUpdate, String>>,
-    outgoing: mpsc::SyncSender<Vec<Message>>,
+    outgoing: mpsc::SyncSender<Outgoing>,
 }
 
 impl Connection {
-    fn start(host: String, game: &PlaySession) -> Result<Self, String> {
+    fn start(host: String, password: String, game: &PlaySession) -> Result<Self, String> {
         let config = game
             .player
             .as_ref()
@@ -554,7 +783,7 @@ impl Connection {
         thread::Builder::new()
             .name("live-client".into())
             .spawn(move || {
-                if let Err(error) = live_loop(&host, client, &send, packets) {
+                if let Err(error) = live_loop(&host, &password, client, &send, packets) {
                     let _ = send.send(Err(format!("{host}: {error}")));
                 }
             })
@@ -564,7 +793,12 @@ impl Connection {
 
     fn send(&self, driver: &mut GameDriver) -> Result<(), String> {
         let mut packets = driver.drain_outgoing_packets();
-        if packets.is_empty() {
+        let frames = driver
+            .live_client
+            .as_mut()
+            .map(LiveClient::drain_outgoing_frames)
+            .unwrap_or_default();
+        if packets.is_empty() && frames.is_empty() {
             return Ok(());
         }
         for packet in &mut packets {
@@ -574,7 +808,7 @@ impl Connection {
             }
         }
         self.outgoing
-            .try_send(packets)
+            .try_send(Outgoing { packets, frames })
             .map_err(|e| format!("live send: {e}"))
     }
 
@@ -615,16 +849,35 @@ impl Connection {
                     session.events.time = state.time.into();
                     session.events.moon_phase =
                         MoonPhase::from_index(state.moon_phase).unwrap_or_default();
-                    let title = game.ui.screen() != AppScreen::InGame;
+                    for npc in client.sync_state().npcs.values() {
+                        sync_npc(&mut session, npc);
+                    }
+                    game.ui.menu.finish_connection(Ok(()));
+                    let server = std::mem::take(&mut game.ui.menu.multiplayer);
                     game.replace_world(session, header);
+                    game.ui.menu.multiplayer = server;
                     game.local_slot = Some(slot);
                     game.driver.attach_live_client(*client);
-                    if title {
-                        game.ui.show_title(&mut game.driver, &game.header.name);
-                    }
+                    game.drain_live_events(None);
                     eprintln!("Joined {} as player {slot}", game.header.name);
                 }
-                LiveUpdate::Tiles(bounds, cells) => {
+                LiveUpdate::Event(message) => {
+                    let npc_slot = match &message {
+                        Message::Raw { id, payload } if id.get() == 23 && payload.len() >= 2 => {
+                            Some(i16::from_le_bytes([payload[0], payload[1]]))
+                        }
+                        _ => None,
+                    };
+                    if let Some(client) = &mut game.driver.live_client {
+                        client.apply_message(message)?;
+                        game.drain_live_events(npc_slot);
+                    }
+                }
+                LiveUpdate::Tiles(bounds, cells, edits) => {
+                    if let Some(client) = &mut game.driver.live_client {
+                        client.state.tile_edits_applied = edits;
+                        client.sync_state_mut().tile_edits_applied = edits;
+                    }
                     let mut cells = cells.into_iter();
                     for y in bounds.y..bounds.bottom() as i32 {
                         for x in bounds.x..bounds.right() as i32 {
@@ -664,9 +917,10 @@ fn send_message(stream: &mut TcpStream, message: Message) -> io::Result<()> {
 
 fn live_loop(
     host: &str,
+    password: &str,
     client: LiveClient,
     updates: &mpsc::SyncSender<Result<LiveUpdate, String>>,
-    outgoing: mpsc::Receiver<Vec<Message>>,
+    outgoing: mpsc::Receiver<Outgoing>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut socket = Err(io::Error::other("no server address resolved"));
     for addr in host.to_socket_addrs()? {
@@ -698,8 +952,11 @@ fn live_loop(
         loop {
             match outgoing.try_recv() {
                 Ok(batch) => {
-                    for packet in batch {
+                    for packet in batch.packets {
                         send_message(&mut socket, packet)?;
+                    }
+                    for frame in batch.frames {
+                        socket.write_all(&frame)?;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -731,6 +988,19 @@ fn live_loop(
             used += size;
             let msg =
                 Message::decode(packet).map_err(|e| format!("packet {}: {e}", packet.id.get()))?;
+            // The server requests a password (37) before assigning a slot.
+            if packet.id.get() == 37 && sync.slot.is_none() {
+                let mut payload = BinaryWriter::new();
+                payload.write_string(password)?;
+                send_message(
+                    &mut socket,
+                    Message::Raw {
+                        id: MessageId::new(38).unwrap(),
+                        payload: payload.into_bytes(),
+                    },
+                )?;
+                continue;
+            }
             if let Some(update) = sync.apply(msg, &mut socket)?
                 && updates.send(Ok(update)).is_err()
             {
@@ -756,6 +1026,14 @@ impl LiveSync {
         let client = &mut self.client;
         let state = client.state();
         let joined = state.spawn_complete;
+        // After spawn the driver applies small UI and NPC packets once.
+        // Keep section decompression and tile edits on the worker.
+        if joined
+            && (matches!(msg, Message::Status { .. })
+                || matches!(msg.id().get(), 23 | 25 | 81 | 82 | 107 | 119))
+        {
+            return Ok(Some(LiveUpdate::Event(msg)));
+        }
         let mut rect = None;
         let mut player = None;
         let mut clock = false;
@@ -818,7 +1096,10 @@ impl LiveSync {
         // (including liquid and individual tile edits) leave a dirty cell.
         rect = rect.or_else(|| client.state.tiles.dirty_bounds());
         client.state.tiles.clear_dirty();
-        client.state.chat_log.clear();
+        if client.state.chat_log.len() > crate::live_client::MAX_SYNC_CHAT_LOG {
+            client.state.chat_log.remove(0);
+        }
+
         let state = client.state();
         let update = if !joined {
             if !state.spawn_complete {
@@ -834,7 +1115,7 @@ impl LiveSync {
                 let index = y as usize * state.tiles.width() + bounds.x as usize;
                 cells.extend_from_slice(&state.tiles.cells()[index..index + bounds.width as usize]);
             }
-            LiveUpdate::Tiles(bounds, cells)
+            LiveUpdate::Tiles(bounds, cells, client.sync_state().tile_edits_applied)
         } else if let Some(id) = player {
             LiveUpdate::Player(client.player(id).unwrap().clone())
         } else if clock {
@@ -859,16 +1140,128 @@ struct Input {
     ui_contacts: BTreeMap<u64, (Vec2, Instant)>,
 }
 
+// The driver has a quick-heal input. Mana and buff potions use the
+// simulation's validated consumable path, including when no catalog is loaded.
+fn quick_mana(session: &mut GameSession) {
+    let vitals = &session.player.vitals;
+    if vitals.mana >= vitals.max_mana {
+        return;
+    }
+    if let Some(id) = session
+        .player
+        .inventory
+        .slots
+        .iter()
+        .flatten()
+        .map(|stack| stack.item_id)
+        .find(|id| matches!(id.get(), 110 | 189 | 500 | 2209))
+    {
+        session.use_consumable(id);
+    }
+}
+
+fn quick_buff(session: &mut GameSession) {
+    // Potion and buff IDs supported by tr_sim::item_behaviors. Avoid
+    // refreshing an active buff or consuming duplicate stacks.
+    const POTIONS: &[(u16, u16)] = &[
+        (288, 1),
+        (289, 2),
+        (290, 3),
+        (292, 5),
+        (295, 8),
+        (296, 9),
+        (298, 11),
+        (299, 12),
+        (302, 15),
+        (305, 18),
+        (2345, 113),
+        (2346, 114),
+        (2347, 115),
+        (2349, 117),
+    ];
+    for index in 0..session.player.inventory.slots.len() {
+        let Some(item) = session.player.inventory.slots[index] else {
+            continue;
+        };
+        let Some(&(_, buff)) = POTIONS.iter().find(|(id, _)| *id == item.item_id.get()) else {
+            continue;
+        };
+        if !session.player.buffs.iter().any(|b| b.id.get() == buff) {
+            session.use_consumable(item.item_id);
+        }
+    }
+}
+
 impl Input {
+    fn keyboard(
+        &mut self,
+        physical: PhysicalKey,
+        text: Option<&str>,
+        down: bool,
+        repeat: bool,
+        game: &mut PlaySession,
+    ) {
+        if down && (game.ui.active_text_field.is_some() || game.ui.chat.open) {
+            if game.ui.active_text_field.is_none() {
+                game.ui.open_chat();
+            }
+            match physical {
+                PhysicalKey::Code(KeyCode::Backspace) => game.ui.handle_backspace(),
+                PhysicalKey::Code(
+                    key @ (KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape),
+                ) => {
+                    if !repeat {
+                        self.key(key, down, game);
+                    }
+                }
+                _ => {
+                    if let Some(text) = text {
+                        for ch in text.chars() {
+                            game.ui.handle_text_input(ch);
+                        }
+                    }
+                }
+            }
+        } else if !repeat && let PhysicalKey::Code(code) = physical {
+            self.key(code, down, game);
+        }
+    }
+
     fn key(&mut self, key: KeyCode, down: bool, game: &mut PlaySession) {
         use KeyCode::*;
         self.touch_active = false;
-        if down && (game.ui.screen() != AppScreen::InGame || key == Escape) {
+        // Back first dismisses focused fields, panels, maps and modals.
+        // On an unobstructed screen Escape opens the inventory, or Pause
+        // when the user has enabled auto-pause.
+        if down
+            && key == Escape
+            && game.ui.screen() == AppScreen::InGame
+            && game.ui.active_text_field.is_none()
+            && !game.ui.modal()
+            && !game.ui.panel_open()
+            && !game.driver.ui.inventory.open
+            && !game.driver.ui.settings.autopause
+            && !matches!(
+                game.driver.ui.map.mode,
+                MapMode::Fullscreen | MapMode::Overlay
+            )
+            && game.driver.session.player.alive
+        {
+            game.driver.ui.toggle_inventory();
+            return;
+        }
+        if down
+            && (game.ui.screen() != AppScreen::InGame
+                || game.ui.modal()
+                || game.ui.active_text_field.is_some()
+                || key == Escape
+                || key == Pause)
+        {
             let input = match key {
                 ArrowUp => MenuInput::Up,
                 ArrowDown => MenuInput::Down,
                 Enter | NumpadEnter => MenuInput::Confirm,
-                Escape => MenuInput::Back,
+                Escape | Pause => MenuInput::Back,
                 _ => return,
             };
             game.ui.handle_menu_input(&mut game.driver, input);
@@ -887,7 +1280,31 @@ impl Input {
             _ if !down => {}
             KeyE => raw.toggle_inventory = true,
             KeyH => raw.quick_heal = true,
-            KeyM => raw.toggle_map = true,
+            KeyB => quick_buff(&mut game.driver.session),
+            KeyJ => quick_mana(&mut game.driver.session),
+            KeyM if game.driver.ui.settings.map_enabled => {
+                let map = &mut game.driver.ui.map;
+                map.set_mode(if map.mode == MapMode::Fullscreen {
+                    MapMode::Minimap
+                } else {
+                    MapMode::Fullscreen
+                });
+            }
+            Tab if game.driver.ui.settings.map_enabled => {
+                let map = &mut game.driver.ui.map;
+                map.set_mode(match map.mode {
+                    MapMode::Hidden | MapMode::Fullscreen => MapMode::Minimap,
+                    MapMode::Minimap => MapMode::Overlay,
+                    MapMode::Overlay => MapMode::Hidden,
+                });
+            }
+            Enter | NumpadEnter => {
+                *raw = RawDesktopInput {
+                    cursor_screen: raw.cursor_screen,
+                    ..Default::default()
+                };
+                game.ui.open_chat();
+            }
             _ => {
                 const DIGITS: [KeyCode; 10] = [
                     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
@@ -924,11 +1341,16 @@ impl Input {
         }
     }
 
-    fn scroll(&mut self, delta: MouseScrollDelta, driver: &mut GameDriver) {
+    fn scroll(&mut self, delta: MouseScrollDelta, game: &mut PlaySession) {
         self.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => f64::from(y),
             MouseScrollDelta::PixelDelta(pos) => pos.y / 40.,
         };
+        let driver = &mut game.driver;
+        if game.ui.scroll((self.wheel as i32).saturating_neg()) {
+            self.wheel = self.wheel.fract();
+            return;
+        }
         if driver.ui.inventory.open && !driver.paused {
             driver
                 .ui
@@ -1149,28 +1571,22 @@ impl Display {
             .present_compiled_frame(&view, &compiled, &mut game.compiler.atlas);
         let driver = &mut game.driver;
         let changed = game.ui.update(driver, mobile, pointer);
-        if driver.paused
-            || driver.ui.inventory.open
-            || driver.ui.map.is_visible()
-            || game.ui.touch_enabled(mobile)
-        {
-            if changed || self.overlay.is_none() {
-                let v = driver.viewport;
-                let overlay = self
-                    .overlay
-                    .get_or_insert_with(|| RgbaImage::new(v.width, v.height));
-                if overlay.bounds() != v {
-                    *overlay = RgbaImage::new(v.width, v.height);
-                } else {
-                    overlay.pixels.fill(0);
-                }
-                game.ui
-                    .render(overlay, &mut game.cache, driver)
-                    .map_err(|e| format!("drawing UI: {e}"))?;
-                self.renderer.present_rgba_overlay(&view, overlay);
+        if changed || self.overlay.is_none() {
+            let v = driver.viewport;
+            let overlay = self
+                .overlay
+                .get_or_insert_with(|| RgbaImage::new(v.width, v.height));
+            if overlay.bounds() != v {
+                *overlay = RgbaImage::new(v.width, v.height);
             } else {
-                self.renderer.redraw_rgba_overlay(&view);
+                overlay.pixels.fill(0);
             }
+            game.ui
+                .render(overlay, &mut game.cache, driver)
+                .map_err(|e| format!("drawing UI: {e}"))?;
+            self.renderer.present_rgba_overlay(&view, overlay);
+        } else {
+            self.renderer.redraw_rgba_overlay(&view);
         }
         self.window.pre_present_notify();
         output.present();
@@ -1178,7 +1594,13 @@ impl Display {
     }
 }
 
+enum GenerationUpdate {
+    Progress(f32, String),
+    Finished(io::Result<PathBuf>),
+}
+
 pub struct TerrariaApp {
+    generation: Option<mpsc::Receiver<GenerationUpdate>>,
     config: PlayConfig,
     game: PlaySession,
     connection: Option<Connection>,
@@ -1191,16 +1613,23 @@ pub struct TerrariaApp {
 
 impl TerrariaApp {
     pub fn new(config: PlayConfig) -> Result<Self, String> {
-        let game = PlaySession::load(&config)?;
+        let saves = profile(&config);
+        Self::with_saves(config, saves)
+    }
+
+    fn with_saves(config: PlayConfig, saves: SaveManager) -> Result<Self, String> {
+        let game = PlaySession::load(&config, saves)?;
         let connection = config
             .connect_host
             .as_ref()
-            .map(|host| Connection::start(host.clone(), &game))
+            .filter(|_| game.ui.screen() != AppScreen::ContentOnboarding)
+            .map(|host| Connection::start(host.clone(), String::new(), &game))
             .transpose()?;
         let now = Instant::now();
         Ok(Self {
             config,
             connection,
+            generation: None,
             game,
             display: None,
             input: Input::default(),
@@ -1227,37 +1656,217 @@ impl TerrariaApp {
         self.game.driver.ui.touch = self.game.driver.touch.clone();
     }
 
-    fn handle_request(&mut self, events: &ActiveEventLoop) {
-        match self.game.ui.take_request() {
-            Some(PlayRequest::NewSmallWorld) => {
+    fn entered_world(&mut self) {
+        self.connection = None;
+        self.release_input();
+        self.last_step = Instant::now();
+    }
+
+    // Return true only when the window should close. Keeping winit out of
+    // dispatch also lets the same path run without a display or audio device.
+    fn handle_ui_requests(&mut self, request: PlayRequest) -> Result<bool, String> {
+        let game = &mut self.game;
+        let saves = &game.saves;
+        match request {
+            PlayRequest::NewSmallWorld => {
+                let (session, header) = generated_session(WorldSize::Small);
+                game.replace_world(session, header);
+                self.entered_world();
+            }
+            PlayRequest::SaveAndQuit => {
+                if (self.connection.is_none() || game.local_slot.is_some())
+                    && let Err(error) = game.save(true)
+                {
+                    game.ui.set_screen(AppScreen::Pause);
+                    game.driver.paused = true;
+                    return Err(error);
+                }
+                game.driver.live_client = None;
+                game.local_slot = None;
+                game.local_world = None;
+                game.player = None;
+                game.ui.show_title(&mut game.driver, &game.header.name);
+                game.ui.sync_saves(&game.saves);
                 self.connection = None;
                 self.release_input();
-                let (session, header) = generated_session(WorldSize::Small);
-                self.game.replace_world(session, header);
-                self.last_step = Instant::now();
             }
-            Some(PlayRequest::SaveAndQuit) => {
-                // A pending connection has no world or player progress to save.
-                if self.connection.is_some() && self.game.local_slot.is_none() {
-                    events.exit();
-                } else if let Err(error) = self.game.save(true) {
-                    // Keep the session available through Play World for retry.
-                    eprintln!("Save failed: {error}");
+            PlayRequest::Quit => return Ok(true),
+            PlayRequest::LoadCharacterAndWorld {
+                player_path,
+                world_path,
+            } => {
+                game.load_pair(player_path, world_path)?;
+                self.entered_world();
+            }
+            PlayRequest::CreateCharacter(req) => {
+                let path = saves.create_character(&req).map_err(|e| e.to_string())?;
+                game.ui.sync_saves(saves);
+                let menu = &mut game.ui.menu;
+                menu.selected_character = Some(
+                    menu.characters
+                        .iter()
+                        .position(|c| Path::new(&c.path_hint) == path)
+                        .ok_or("Created character could not be listed")?,
+                );
+                let next = if menu.multiplayer_mode == Some(MultiplayerMode::JoinViaIp) {
+                    AppScreen::MultiplayerConnect
                 } else {
-                    events.exit();
+                    AppScreen::WorldSelect
+                };
+                game.ui.set_screen(next);
+                game.driver.paused = true;
+            }
+            PlayRequest::CreateWorld(req) => {
+                game.ui.menu.world_gen.world_name.clone_from(&req.name);
+                game.ui.menu.world_gen.seed.clone_from(&req.seed);
+                game.ui.menu.world_gen.update(0., "", 0.);
+                let saves = saves.clone();
+                let (tx, rx) = mpsc::channel();
+                thread::Builder::new()
+                    .name("world-generation".into())
+                    .spawn(move || {
+                        let result = saves.create_world_with_progress(&req, |p, step| {
+                            let _ = tx.send(GenerationUpdate::Progress(p, step.to_owned()));
+                        });
+                        let _ = tx.send(GenerationUpdate::Finished(result));
+                    })
+                    .map_err(|e| e.to_string())?;
+                self.generation = Some(rx);
+                game.ui.set_screen(AppScreen::WorldGenProgress);
+                game.driver.paused = true;
+            }
+            PlayRequest::DeleteCharacter(path) => {
+                let result = saves.delete_player(&path);
+                game.ui.sync_saves(saves);
+                result.map_err(|e| e.to_string())?;
+            }
+            PlayRequest::DeleteWorld(path) => {
+                let result = saves.delete_world(&path);
+                game.ui.sync_saves(saves);
+                result.map_err(|e| e.to_string())?;
+            }
+            PlayRequest::Rename { save, name } => {
+                let result = match save {
+                    SaveTarget::Character(path) => saves.rename_player(Path::new(&path), &name),
+                    SaveTarget::World(path) => saves.rename_world(Path::new(&path), &name),
+                };
+                game.ui.sync_saves(saves);
+                result.map_err(|e| e.to_string())?;
+            }
+            PlayRequest::ToggleFavorite(path) => {
+                let result = saves.toggle_favorite(&path);
+                game.ui.sync_saves(saves);
+                result.map_err(|e| e.to_string())?;
+            }
+            PlayRequest::CheckContent(path) => {
+                let validation = save_manager::validate_content_dir(&path);
+                game.ui.menu.onboarding.selected_path = Some(path.clone());
+                if !validation.valid {
+                    game.ui.set_screen(AppScreen::ContentOnboarding);
+                    return Err(format!("Missing {}", validation.missing.join(", ")));
+                }
+                self.config.content_dir = path;
+                game.cache = TextureCache::new(&self.config.content_dir);
+                load_bindings(&mut game.driver, &self.config.content_dir);
+                game.ui.show_title(&mut game.driver, &game.header.name);
+                game.ui.sync_saves(saves);
+            }
+            PlayRequest::ConnectMultiplayer {
+                host,
+                port,
+                password,
+            } => {
+                let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                };
+                if let Some(path) = game.ui.selected_player_path() {
+                    game.player = Some(load_player_file(path)?);
+                }
+                self.connection = Some(Connection::start(address, password, game)?);
+                game.driver.live_client = None;
+                game.local_slot = None;
+                game.local_world = None;
+                game.ui.set_screen(AppScreen::MultiplayerConnect);
+                game.ui.menu.multiplayer_mode = Some(MultiplayerMode::JoinViaIp);
+                game.ui.menu.multiplayer.host = host;
+                game.ui.menu.multiplayer.port = port;
+                game.ui.menu.multiplayer.status_message = "Connecting...".into();
+                game.driver.paused = true;
+                self.release_input();
+            }
+            PlayRequest::SendChat(text) => {
+                if let Some(client) = &mut game.driver.live_client {
+                    client.send_chat_message(&text).map_err(|e| e.to_string())?;
+                }
+                game.ui.push_chat(text, Color::WHITE);
+            }
+            PlayRequest::ApplyAudioVolumes { master, music, sfx } => {
+                let mut mixer = game.driver.mixer();
+                mixer.set_master_volume(master);
+                mixer.set_music_volume(music);
+                mixer.set_sfx_volume(sfx);
+            }
+        }
+        Ok(false)
+    }
+
+    fn poll_generation(&mut self) {
+        let Some(updates) = &self.generation else {
+            return;
+        };
+        let result = loop {
+            match updates.try_recv() {
+                Ok(GenerationUpdate::Progress(p, step)) => {
+                    self.game.ui.menu.world_gen.update(p, step, 0.)
+                }
+                Ok(GenerationUpdate::Finished(result)) => break result.map_err(|e| e.to_string()),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break Err("World generation stopped".into());
                 }
             }
-            Some(PlayRequest::Quit) => events.exit(),
-            None => {}
+        };
+        self.generation = None;
+        let player_path = self.game.ui.selected_player_path();
+        match result.and_then(|path| self.game.load_pair(player_path, path)) {
+            Ok(()) => self.entered_world(),
+            Err(error) => {
+                self.game.ui.sync_saves(&self.game.saves);
+                self.game.ui.menu.finish_generation(Err(error));
+            }
         }
     }
 
+    fn disconnect(&mut self, error: String) {
+        self.connection = None;
+        let game = &mut self.game;
+        if game.local_slot.is_some()
+            && let Err(save_error) = game.save(false)
+        {
+            game.driver.live_client = None;
+            game.driver.paused = true;
+            game.ui.set_screen(AppScreen::Pause);
+            game.ui.menu.last_error = Some(format!("{error}. {save_error}"));
+            self.release_input();
+            return;
+        }
+        game.driver.live_client = None;
+        game.local_slot = None;
+        game.driver.paused = true;
+        game.ui.set_screen(AppScreen::MultiplayerConnect);
+        game.ui.menu.multiplayer_mode = Some(MultiplayerMode::JoinViaIp);
+        game.ui.menu.finish_connection(Err(error));
+        self.release_input();
+    }
+
     fn redraw(&mut self) -> Result<(), String> {
-        let Some(display) = self.display.as_mut().filter(|d| d.drawable()) else {
-            return Ok(());
-        };
-        if let Some(connection) = &self.connection {
-            connection.receive(&mut self.game)?;
+        self.poll_generation();
+        if let Some(connection) = &self.connection
+            && let Err(error) = connection.receive(&mut self.game)
+        {
+            self.disconnect(error);
         }
         let now = Instant::now();
         let dt = now.duration_since(self.last_step).as_secs_f32();
@@ -1270,11 +1879,16 @@ impl TerrariaApp {
             driver.step_frame(dt, self.input.frame(driver.viewport));
             self.last_step = now;
         }
-        if let Some(connection) = &self.connection {
-            connection.send(driver)?;
-        }
         // The UI state has already applied toggle intents in step_frame.
         driver.ui.take_commands();
+        if let Some(connection) = &self.connection
+            && let Err(error) = connection.send(driver)
+        {
+            self.disconnect(error);
+        }
+        let Some(display) = self.display.as_mut().filter(|d| d.drawable()) else {
+            return Ok(());
+        };
         display.present(
             &mut self.game,
             cfg!(target_os = "android") || self.input.touch_active,
@@ -1328,21 +1942,20 @@ impl ApplicationHandler for TerrariaApp {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
             WindowEvent::Resized(size) => self.resize(size),
             WindowEvent::Focused(false) => self.release_input(),
-            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    self.input
-                        .key(code, event.state.is_pressed(), &mut self.game);
-                }
-            }
+            WindowEvent::KeyboardInput { event, .. } => self.input.keyboard(
+                event.physical_key,
+                event.text.as_deref(),
+                event.state.is_pressed(),
+                event.repeat,
+                &mut self.game,
+            ),
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.desktop.cursor_screen = Vec2::new(position.x as f32, position.y as f32);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.input.mouse(button, state.is_pressed(), &mut self.game)
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                self.input.scroll(delta, &mut self.game.driver)
-            }
+            WindowEvent::MouseWheel { delta, .. } => self.input.scroll(delta, &mut self.game),
             WindowEvent::Touch(touch) => self.input.touch(
                 touch.id,
                 touch.phase,
@@ -1356,7 +1969,29 @@ impl ApplicationHandler for TerrariaApp {
             }
             _ => {}
         }
-        self.handle_request(events);
+        if let Some(request) = self.game.ui.take_request() {
+            match self.handle_ui_requests(request) {
+                Ok(true) => events.exit(),
+                Ok(false) => {}
+                Err(error) => {
+                    if self.game.ui.screen() == AppScreen::WorldGenProgress {
+                        self.game.ui.menu.finish_generation(Err(error));
+                    } else {
+                        self.game.ui.menu.last_error = Some(error);
+                    }
+                }
+            }
+        }
+        // Backing out during a join must also cancel the pending worker.
+        if self.connection.is_some()
+            && self.game.local_slot.is_none()
+            && !matches!(
+                self.game.ui.screen(),
+                AppScreen::MultiplayerConnect | AppScreen::InGame
+            )
+        {
+            self.connection = None;
+        }
     }
 
     fn exiting(&mut self, _events: &ActiveEventLoop) {
@@ -1401,12 +2036,14 @@ pub fn run_desktop(config: PlayConfig) -> Result<(), String> {
 pub fn android_main(app: android_activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    let Some(root) = [app.external_data_path(), app.internal_data_path()]
-        .into_iter()
+    let roots = [app.external_data_path(), app.internal_data_path()];
+    let Some(root) = roots
+        .iter()
         .flatten()
-        .find(|dir| dir.join("Content/Images").is_dir())
+        .find(|p| save_manager::validate_content_dir(&p.join("Content")).valid)
+        .or_else(|| roots.iter().flatten().next())
     else {
-        eprintln!("Missing Content/Images in app-private external or internal storage");
+        eprintln!("No application storage directory");
         return;
     };
     let mut config = PlayConfig::new(root.join("Content"));
@@ -1421,6 +2058,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
             *slot = Some(path);
         }
     }
+    config.start_in_menu = config.world_path.is_none();
     let result = EventLoop::builder()
         .with_android_app(app)
         .build()
@@ -1436,7 +2074,11 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use tr_format::player::Stats;
-    use tr_protocol::packet::TileSection;
+    use tr_protocol::multiplayer_sync::{
+        CombatTextNumber, CombatTextString, NetModuleChat, NpcUpdate, SyncPacket,
+    };
+    use tr_protocol::packet::{NetworkText, TileSection};
+    use tr_ui::menus::{CharacterCreateState, WorldCreateState};
 
     struct Scratch(PathBuf);
 
@@ -1446,6 +2088,16 @@ mod tests {
                 std::env::temp_dir().join(format!("tr-gpu-shell-{}-{name}", std::process::id()));
             fs::create_dir(&path).unwrap();
             fs::create_dir(path.join("Images")).unwrap();
+            fs::create_dir(path.join("Sounds")).unwrap();
+            for file in [
+                "Images/Tiles_0.xnb",
+                "Images/Wall_1.xnb",
+                "Images/Inventory_Back.xnb",
+                "Sounds/test.xnb",
+                "Wave Bank.xwb",
+            ] {
+                fs::write(path.join(file), []).unwrap();
+            }
             Self(path)
         }
     }
@@ -1454,6 +2106,195 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    impl Scratch {
+        fn app(&self) -> TerrariaApp {
+            let mut config = PlayConfig::new(self.0.clone());
+            config.start_in_menu = true;
+            TerrariaApp::with_saves(config, SaveManager::from_root(&self.0)).unwrap()
+        }
+    }
+
+    #[test]
+    fn create_character_favorite_rename_and_delete_refresh_lists() {
+        let dir = Scratch::new("character");
+        let mut app = dir.app();
+        for name in ["Zed", "Ada"] {
+            app.handle_ui_requests(PlayRequest::CreateCharacter(CharacterCreateState {
+                name: name.into(),
+                ..Default::default()
+            }))
+            .unwrap();
+        }
+        assert_eq!(app.game.ui.screen(), AppScreen::WorldSelect);
+        let player = app.game.ui.selected_player_path().unwrap();
+        assert_eq!(SaveManager::load_player(&player).unwrap().name, "Ada");
+        app.handle_ui_requests(PlayRequest::ToggleFavorite(player.clone()))
+            .unwrap();
+        assert!(app.game.ui.menu.characters[0].favorite);
+        assert!(dir.app().game.ui.menu.characters[0].favorite);
+        app.handle_ui_requests(PlayRequest::Rename {
+            save: SaveTarget::Character(player.to_string_lossy().into_owned()),
+            name: "Bea".into(),
+        })
+        .unwrap();
+        let renamed = &app.game.ui.menu.characters[0];
+        assert_eq!(renamed.name, "Bea");
+        app.handle_ui_requests(PlayRequest::DeleteCharacter(
+            renamed.path_hint.clone().into(),
+        ))
+        .unwrap();
+        assert_eq!(app.game.ui.menu.characters.len(), 1);
+        assert_eq!(app.game.ui.menu.characters[0].name, "Zed");
+    }
+
+    #[test]
+    fn create_world_save_and_quit_reload_and_delete() {
+        let dir = Scratch::new("world");
+        let mut app = dir.app();
+        app.handle_ui_requests(PlayRequest::CreateCharacter(CharacterCreateState {
+            name: "Hero".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let player_path = app.game.ui.selected_player_path().unwrap();
+        app.handle_ui_requests(PlayRequest::CreateWorld(WorldCreateState {
+            name: "Test world".into(),
+            seed: "123".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(app.game.ui.screen(), AppScreen::WorldGenProgress);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while app.generation.is_some() {
+            app.poll_generation();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.game.ui.screen(),
+            AppScreen::InGame,
+            "{:?}",
+            app.game.ui.menu.last_error
+        );
+        assert!(!app.game.driver.paused);
+        assert_eq!(app.game.ui.menu.worlds.len(), 1);
+        assert_eq!(app.game.driver.session.world.width(), 4200);
+        assert_eq!(app.game.player.as_ref().unwrap().0, player_path);
+        let world_path = app.game.local_world.as_ref().unwrap().0.clone();
+        app.game.driver.session.events.time = 345.;
+        app.game.driver.session.player.vitals.life = 79;
+        assert!(!app.handle_ui_requests(PlayRequest::SaveAndQuit).unwrap());
+        assert_eq!(app.game.ui.screen(), AppScreen::MainMenu);
+        assert!(app.game.driver.paused);
+        assert_eq!(
+            SaveManager::load_player(&player_path).unwrap().stats.life,
+            79
+        );
+        assert_eq!(
+            SaveManager::load_world(&world_path).unwrap().header.time,
+            345.
+        );
+        app.handle_ui_requests(PlayRequest::ToggleFavorite(world_path.clone()))
+            .unwrap();
+        assert!(app.game.ui.menu.worlds[0].favorite);
+        app.handle_ui_requests(PlayRequest::DeleteWorld(world_path.clone()))
+            .unwrap();
+        assert!(!world_path.exists());
+        assert!(app.game.ui.menu.worlds.is_empty());
+        assert!(app.handle_ui_requests(PlayRequest::Quit).unwrap());
+    }
+
+    #[test]
+    fn missing_content_blocks_join_and_can_be_rechecked() {
+        let dir = Scratch::new("onboarding");
+        let mut config = PlayConfig::new(dir.0.join("missing"));
+        config.connect_host = Some("127.0.0.1:7777".into());
+        let mut app = TerrariaApp::with_saves(config, SaveManager::from_root(&dir.0)).unwrap();
+        assert_eq!(app.game.ui.screen(), AppScreen::ContentOnboarding);
+        assert!(app.game.driver.paused && app.connection.is_none());
+        app.game.compile().unwrap();
+        app.handle_ui_requests(PlayRequest::CheckContent(dir.0.clone()))
+            .unwrap();
+        assert_eq!(app.game.ui.screen(), AppScreen::MainMenu);
+        assert_eq!(app.game.cache.content_dir(), dir.0);
+    }
+
+    #[test]
+    fn send_chat_text_focus_hotkeys_and_audio_gains() {
+        use KeyCode::*;
+        let dir = Scratch::new("chat");
+        let mut app = dir.app();
+        app.handle_ui_requests(PlayRequest::SendChat("hello".into()))
+            .unwrap();
+        assert_eq!(app.game.ui.chat.messages[0].text, "hello");
+        app.handle_ui_requests(PlayRequest::ApplyAudioVolumes {
+            master: 0.8,
+            music: 0.25,
+            sfx: 0.4,
+        })
+        .unwrap();
+        let game = &mut app.game;
+        {
+            let mixer = game.driver.mixer();
+            assert_eq!(
+                (
+                    mixer.master_volume(),
+                    mixer.music_volume(),
+                    mixer.sfx_volume()
+                ),
+                (0.8, 0.25, 0.4)
+            );
+        }
+        game.ui.set_screen(AppScreen::InGame);
+        game.driver.paused = false;
+        let input = &mut app.input;
+        input.key(Enter, true, game);
+        input.keyboard(PhysicalKey::Code(KeyM), Some("m星x"), true, false, game);
+        input.keyboard(
+            PhysicalKey::Code(Backspace),
+            Some("\u{8}"),
+            true,
+            true,
+            game,
+        );
+        input.keyboard(PhysicalKey::Code(Enter), Some("\r"), true, false, game);
+        assert_eq!(game.ui.chat.messages[1].text, "m星");
+        assert!(!game.ui.chat.open);
+        assert_ne!(game.driver.ui.map.mode, MapMode::Fullscreen);
+        input.key(KeyM, true, game);
+        assert_eq!(game.driver.ui.map.mode, MapMode::Fullscreen);
+        input.key(Escape, true, game);
+        assert_eq!(game.driver.ui.map.mode, MapMode::Minimap);
+        input.key(Escape, true, game);
+        assert!(game.driver.ui.inventory.open);
+        input.key(Escape, true, game);
+        assert!(!game.driver.ui.inventory.open);
+        game.driver.ui.settings.autopause = true;
+        input.key(Escape, true, game);
+        assert_eq!(game.ui.screen(), AppScreen::Pause);
+        input.key(Escape, true, game);
+        assert_eq!(game.ui.screen(), AppScreen::InGame);
+        input.key(Tab, true, game);
+        assert_eq!(game.driver.ui.map.mode, MapMode::Overlay);
+        let session = &mut game.driver.session;
+        session.player.vitals.mana = 0;
+        for (i, id) in [110, 292, 289].into_iter().enumerate() {
+            session.player.inventory.slots[i] =
+                Some(ItemStack::new(tr_core::ItemId::new(id).unwrap(), 2, 30));
+        }
+        input.key(KeyJ, true, game);
+        input.key(KeyB, true, game);
+        input.key(KeyB, true, game);
+        assert!(game.driver.session.player.vitals.mana > 0);
+        assert_eq!(game.driver.session.player.buffs.len(), 3);
+        assert_eq!(
+            game.driver.session.player.inventory.slots[1].unwrap().stack,
+            1
+        );
+        input.key(KeyH, true, game);
+        assert!(input.desktop.quick_heal);
     }
 
     #[test]
@@ -1503,13 +2344,21 @@ mod tests {
         config.world_path = Some(world_path.clone());
         config.player_path = Some(player_path.clone());
         config.start_in_menu = true;
-        let mut game = PlaySession::load(&config).unwrap();
-        assert_eq!(game.ui.screen(), AppScreen::Title);
+        let mut game = PlaySession::load(&config, profile(&config)).unwrap();
+        assert_eq!(game.ui.screen(), AppScreen::MainMenu);
         assert!(game.driver.paused);
         let mut input = Input::default();
-        for key in [ArrowDown, ArrowUp, Enter, Enter] {
+        for key in [ArrowDown, ArrowUp, Enter, Enter, Enter] {
             input.key(key, true, &mut game);
         }
+        let Some(PlayRequest::LoadCharacterAndWorld {
+            player_path: chosen,
+            world_path: world,
+        }) = game.ui.take_request()
+        else {
+            panic!("missing load request")
+        };
+        game.load_pair(chosen, world).unwrap();
         assert!(!game.driver.paused);
         assert_eq!(game.driver.session.player.vitals.life, 82);
         let target = game
@@ -1526,10 +2375,10 @@ mod tests {
         input.touch(1, TouchPhase::Ended, target, &mut game);
         assert!(game.ui.panel_open());
         game.ui.update(&mut game.driver, true, target);
-        input.desktop.cursor_screen = Vec2::new(48., 350.);
+        input.desktop.cursor_screen = Vec2::new(42., 456.);
         input.mouse(MouseButton::Left, true, &mut game);
         assert!(game.driver.session.chests[0].items[0].is_none());
-        for key in [Escape, Escape, ArrowDown, Enter] {
+        for key in [Escape, Pause, ArrowDown, Enter] {
             input.key(key, true, &mut game);
         }
         assert_eq!(game.ui.take_request(), Some(PlayRequest::SaveAndQuit));
@@ -1570,7 +2419,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut config = PlayConfig::new(dir.0.clone());
         config.connect_host = Some(listener.local_addr().unwrap().to_string());
-        let mut app = TerrariaApp::new(config).unwrap();
+        let mut app = TerrariaApp::with_saves(config, SaveManager::from_root(&dir.0)).unwrap();
+        let (mut first, _) = listener.accept().unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(
+            read_packet(&mut first),
+            Message::ConnectRequest { .. }
+        ));
+        app.handle_ui_requests(PlayRequest::ConnectMultiplayer {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            password: "test".into(),
+        })
+        .unwrap();
+        assert_eq!(first.read(&mut [0]).unwrap(), 0);
         let connection = app.connection.as_ref().unwrap();
         let (mut server, _) = listener.accept().unwrap();
         server
@@ -1580,6 +2444,21 @@ mod tests {
             read_packet(&mut server),
             Message::ConnectRequest {
                 version: CONNECT_VERSION.into()
+            }
+        );
+        send_message(
+            &mut server,
+            Message::Raw {
+                id: MessageId::new(37).unwrap(),
+                payload: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_packet(&mut server),
+            Message::Raw {
+                id: MessageId::new(38).unwrap(),
+                payload: b"\x04test".to_vec()
             }
         );
         // A single stored DEFLATE block with one empty tile at spawn.
@@ -1620,6 +2499,8 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+        assert_eq!(app.game.ui.screen(), AppScreen::InGame);
+        assert!(!app.game.driver.paused);
         assert_eq!(app.game.header.name, "Server");
         assert_eq!(app.game.driver.session.world.width(), 120);
         let edit = Message::TileManipulation {
@@ -1642,7 +2523,56 @@ mod tests {
                 ..
             }
         ));
+        app.handle_ui_requests(PlayRequest::SendChat("Hi".into()))
+            .unwrap();
+        let connection = app.connection.as_ref().unwrap();
+        connection.send(&mut app.game.driver).unwrap();
+        let chat = read_packet(&mut server);
+        assert_eq!(
+            SyncPacket::decode(chat.id().get(), &chat.encode().unwrap()).unwrap(),
+            Some(SyncPacket::NetModuleChat(NetModuleChat::ClientToServer {
+                command: "Say".into(),
+                text: "Hi".into()
+            }))
+        );
         server.write_all(&frame[1..]).unwrap();
+        let color = Color::rgb(12, 34, 56);
+        let npc = NpcUpdate {
+            npc_slot: 13,
+            pos_x: 128.,
+            pos_y: 160.,
+            vel_x: 1.,
+            vel_y: 0.,
+            target: 7,
+            flags1: 0,
+            flags2: 0,
+            ai: [0.; 4],
+            npc_net_id: 22,
+            life: Some(21),
+            release_owner: None,
+        };
+        for packet in [
+            SyncPacket::NetModuleChat(NetModuleChat::ServerToClient {
+                author_player_id: 2,
+                text: NetworkText::literal("Welcome"),
+                color,
+            }),
+            SyncPacket::CombatTextNumber(CombatTextNumber {
+                pos_x: 70.,
+                pos_y: 80.,
+                color,
+                value: 42,
+            }),
+            SyncPacket::CombatTextString(CombatTextString {
+                pos_x: 100.,
+                pos_y: 120.,
+                color,
+                text: "Notice".into(),
+            }),
+            SyncPacket::NpcUpdate(npc.clone()),
+        ] {
+            server.write_all(&packet.encode_frame()).unwrap();
+        }
         send_message(
             &mut server,
             Message::PlayerActive {
@@ -1679,6 +2609,40 @@ mod tests {
                 .get(),
             1
         );
+        assert_eq!(
+            app.game
+                .driver
+                .live_client
+                .as_ref()
+                .unwrap()
+                .sync_state()
+                .tile_edits_applied,
+            1
+        );
+        let chat = &app.game.ui.chat.messages;
+        assert_eq!(chat.len(), 3);
+        assert_eq!(chat[0].text, "Hi");
+        assert_eq!(chat[1].text, "Welcome");
+        assert_eq!(chat[1].color, color);
+        assert_eq!(chat[2].text, "Notice");
+        let session = &app.game.driver.session;
+        assert_eq!(session.combat_text.active_count(), 1);
+        assert_eq!(session.npcs.slots[13].life, 21);
+        assert_eq!(session.npcs.slots[13].npc_id.get(), 22);
+        server
+            .write_all(
+                &SyncPacket::NpcUpdate(NpcUpdate {
+                    life: Some(0),
+                    ..npc
+                })
+                .encode_frame(),
+            )
+            .unwrap();
+        while app.game.driver.session.npcs.slots[13].active {
+            connection.receive(&mut app.game).unwrap();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
         drop(app);
         assert_eq!(server.read(&mut [0]).unwrap(), 0);
     }

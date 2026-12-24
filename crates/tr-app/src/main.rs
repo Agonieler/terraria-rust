@@ -25,6 +25,7 @@ tr-app live-render --host <host:port> --content-dir <Content> --out <png> [--nam
 tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <trcat>] [--recipes <trrec>] [--ticks 30] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app ui-demo --content-dir <Content> --world <wld> --catalog <trcat> --recipes <trrec> --out <png> [--mobile] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app menu-demo --content-dir <Content> --world <wld> --out <png> [--mode title|shop|chest] [--width 1280] [--height 720]
+tr-app screen-audit --content <Content> --world <wld> --out-dir <dir> [--catalog <trcat>] [--recipes <trrec>]
 tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -34,6 +35,7 @@ enum Demo {
     Play { ticks: u32 },
     Ui { mobile: bool },
     Menu(MenuMode),
+    Audit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,9 +322,16 @@ impl Options {
             Some("play-demo") => Some(Demo::Play { ticks: 30 }),
             Some("menu-demo") => Some(Demo::Menu(MenuMode::Title)),
             Some("ui-demo") => Some(Demo::Ui { mobile: false }),
+            Some("screen-audit") => Some(Demo::Audit),
             _ => return Err(USAGE.into()),
         };
         let live = command == "live-render";
+        let audit = matches!(demo, Some(Demo::Audit));
+        let (content_flag, out_flag) = if audit {
+            ("--content", "--out-dir")
+        } else {
+            ("--content-dir", "--out")
+        };
         let (mut catalog, mut recipes) = (None, None);
         let mut host = None;
         let mut config = LiveClientConfig::default();
@@ -343,7 +352,7 @@ impl Options {
                 .ok_or_else(|| format!("missing value for {key}"))?;
             let invalid = |_| format!("invalid value for {key}");
             match key {
-                "--content-dir" => content = Some(value.into()),
+                _ if key == content_flag => content = Some(value.into()),
                 "--world" if !live => world = Some(PathBuf::from(value)),
                 "--catalog" if demo.is_some() => catalog = Some(value.into()),
                 "--recipes" if demo.is_some() => recipes = Some(value.into()),
@@ -367,16 +376,18 @@ impl Options {
                 "--timeout-ms" if live => {
                     timeout_ms = value.to_string_lossy().parse().map_err(invalid)?
                 }
-                "--out" => out = Some(value.into()),
-                "--width" => width = value.to_string_lossy().parse().map_err(invalid)?,
-                "--height" => height = value.to_string_lossy().parse().map_err(invalid)?,
+                _ if key == out_flag => out = Some(value.into()),
+                "--width" if !audit => width = value.to_string_lossy().parse().map_err(invalid)?,
+                "--height" if !audit => {
+                    height = value.to_string_lossy().parse().map_err(invalid)?
+                }
                 "--x" if demo.is_none() => {
                     x = Some(value.to_string_lossy().parse().map_err(invalid)?)
                 }
                 "--y" if demo.is_none() => {
                     y = Some(value.to_string_lossy().parse().map_err(invalid)?)
                 }
-                "--zoom" => {
+                "--zoom" if !audit => {
                     zoom = value
                         .to_string_lossy()
                         .parse()
@@ -389,7 +400,7 @@ impl Options {
             return Err("width, height and zoom must be finite and positive".into());
         }
         Ok(Self {
-            content: content.ok_or("missing --content-dir")?,
+            content: content.ok_or_else(|| format!("missing {content_flag}"))?,
             source: if live {
                 if timeout_ms == 0 {
                     return Err("timeout must be positive".into());
@@ -416,7 +427,7 @@ impl Options {
             } else {
                 Source::Save(world.ok_or("missing --world")?)
             },
-            out: out.ok_or("missing --out")?,
+            out: out.ok_or_else(|| format!("missing {out_flag}"))?,
             width,
             height,
             x,
@@ -554,7 +565,7 @@ mod demo {
 
     // Find two adjacent columns at the same height, with room for the
     // entire player body. Return the center of the supporting edge.
-    fn ground(session: &GameSession, target: IVec2) -> AppResult<Vec2> {
+    pub(super) fn ground(session: &GameSession, target: IVec2) -> AppResult<Vec2> {
         let surface = |x, y| {
             let cell = session.world.get(IVec2::new(x, y))?;
             if cell.actuated || !solid(cell.active?, session.catalog()) {
@@ -611,15 +622,7 @@ mod demo {
         let body = &mut session.player.body;
         body.position = feet - Vec2::new(body.width * 0.5, body.height);
         body.on_ground = true;
-        for (slot, (id, count)) in HOTBAR.into_iter().enumerate() {
-            let id = ItemId::new(id)?;
-            let limit = session
-                .catalog()
-                .and_then(|c| c.item(id))
-                .map_or(if count == 1 { 1 } else { 9999 }, |item| item.max_stack);
-            session.player.inventory.slots[slot] = Some(ItemStack::new(id, count, limit));
-        }
-        session.player.inventory.select_hotbar(1);
+        stock_hotbar(session)?;
 
         for (id, offset, width, height) in
             [(22, -5, 18., 40.), (46, -13, 18., 20.), (1, 10, 24., 18.)]
@@ -648,9 +651,22 @@ mod demo {
         Ok(())
     }
 
+    pub(super) fn stock_hotbar(session: &mut GameSession) -> AppResult<()> {
+        for (slot, (id, count)) in HOTBAR.into_iter().enumerate() {
+            let id = ItemId::new(id)?;
+            let limit = session
+                .catalog()
+                .and_then(|c| c.item(id))
+                .map_or(if count == 1 { 1 } else { 9999 }, |item| item.max_stack);
+            session.player.inventory.slots[slot] = Some(ItemStack::new(id, count, limit));
+        }
+        session.player.inventory.select_hotbar(1);
+        Ok(())
+    }
+
     // Progression supplies are only for the UI showcase. Keep the play-demo
     // loadout and normal world saves untouched.
-    fn stock_inventory(session: &mut GameSession) -> AppResult<()> {
+    pub(super) fn stock_inventory(session: &mut GameSession) -> AppResult<()> {
         let items = [
             (11, 36),
             (12, 48),
@@ -841,15 +857,18 @@ mod demo {
             }
             println!("Loaded {recipes} recipes in {groups} groups");
         }
-        populate(&mut session)?;
         let ticks = match mode {
+            Demo::Audit => return audit::run(opts, session, header),
             Demo::Play { ticks } => ticks,
-            Demo::Menu(MenuMode::Title) => 30,
-            Demo::Ui { .. } | Demo::Menu(_) => {
-                stock_inventory(&mut session)?;
-                30
-            }
+            Demo::Ui { .. } | Demo::Menu(_) => 30,
         };
+        populate(&mut session)?;
+        if matches!(
+            mode,
+            Demo::Ui { .. } | Demo::Menu(MenuMode::Shop | MenuMode::Chest)
+        ) {
+            stock_inventory(&mut session)?;
+        }
         advance(&mut session, ticks);
         let target = match mode {
             Demo::Menu(mode) => menu_target(&mut session, mode)?,
@@ -896,7 +915,7 @@ mod demo {
                         return Err("demo target is outside interaction range".into());
                     }
                 }
-                Demo::Play { .. } => unreachable!(),
+                Demo::Play { .. } | Demo::Audit => unreachable!(),
             }
             ui.update(
                 &mut driver,
@@ -928,6 +947,728 @@ mod demo {
             opts.out.display()
         );
         Ok(())
+    }
+}
+
+// Deterministic presentation fixtures. The input world and prepared tables
+// are read once. Only the in-memory session is staged for these screenshots.
+mod audit {
+    use super::*;
+    use std::path::Path;
+    use tr_app::{
+        entity_renderer::{EntityScene, NpcVisual, ProjectileVisual, render_entity_scene},
+        font_renderer::VanillaFont,
+        game_driver::{GameDriver, player_center},
+        gpu_scene::GpuSceneCompiler,
+        play_ui::{PlayUi, touch_layout},
+        ui_renderer::{
+            BossBarView, ChatBoxView, DeathOverlayView, EquipmentPanelView, EventBarView,
+            FullUiScene, HudOverlayView, QuickButtonsView, ReforgePanelView, render_full_ui,
+        },
+        ui_screens::{ScreenRenderContext, render_screen},
+        vfx_renderer::{ParticleSystem, VfxCamera, render_all_vfx},
+    };
+    use tr_core::{Color, ItemId, NpcId, PrefixId, TileId};
+    use tr_render::software::RgbaImage;
+    use tr_sim::{
+        inventory::ItemStack,
+        npc::{Npc, vanilla_template},
+        npc_dialogue::{prefix_stats, reforge_cost_copper},
+        particles::{CombatTextKind, ParticleRng},
+        session::GameSession,
+        tiles::{LiquidKind, TileCell},
+    };
+    use tr_ui::{
+        MapMode,
+        achievements_ui::AchievementsUiState,
+        bestiary_ui::BestiaryUiState,
+        hud::InfoAccessoryRow,
+        journey_ui::{DuplicationCategory, DuplicationEntry, JourneyPowersUiState, JourneyTab},
+        menus::{
+            AppScreen, CharacterSummary, ChatLine, Difficulty, EquipmentTab, MenuController,
+            MultiplayerMode, PreviewAnimation, WorldEvil, WorldSize,
+        },
+        settings::{Settings, SettingsTab},
+        tooltip::{DamageClass, PrefixModifierLine, TooltipItemInfo, build_item_tooltip},
+    };
+
+    const DESKTOP: Rect = Rect::new(0, 0, 1280, 720);
+    const MOBILE: Rect = Rect::new(0, 0, 960, 540);
+    const TICK: u64 = 48;
+    const EYE: u16 = 4;
+    const BLADE: u16 = 757;
+
+    fn save(dir: &Path, file: &str, image: &RgbaImage) -> AppResult<()> {
+        let path = dir.join(file);
+        fs::write(&path, encode_png(image))
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        println!("{}x{} -> {}", image.width, image.height, path.display());
+        Ok(())
+    }
+
+    struct Screens {
+        menu: MenuController,
+        settings: Settings,
+        achievements: AchievementsUiState,
+        bestiary: BestiaryUiState,
+        journey: JourneyPowersUiState,
+    }
+
+    impl Screens {
+        fn samples(session: &GameSession) -> AppResult<Self> {
+            let mut menu = MenuController::with_content_available(true);
+            for (name, difficulty, life, mana) in [
+                ("Juniper", Difficulty::Classic, 500, 200),
+                ("Flint", Difficulty::Mediumcore, 340, 160),
+                ("Wren", Difficulty::Journey, 180, 80),
+            ] {
+                menu.characters.push(CharacterSummary {
+                    max_life: life,
+                    max_mana: mana,
+                    favorite: difficulty == Difficulty::Classic,
+                    cloud: difficulty == Difficulty::Journey,
+                    ..CharacterSummary::new(name, difficulty)
+                });
+            }
+            let create = &mut menu.character_create;
+            create.name = "Iris".into();
+            create.set_hair_style(12);
+            create.set_clothing_style(2);
+            create.hair_color = Color::rgb(157, 68, 192);
+            create.shirt_color = Color::rgb(45, 185, 174);
+            create.preview_animation = PreviewAnimation::Walk;
+
+            for (name, seed, size, difficulty, evil) in [
+                (
+                    "Lantern Grove",
+                    "12345",
+                    WorldSize::Medium,
+                    Difficulty::Classic,
+                    WorldEvil::Corruption,
+                ),
+                (
+                    "Scarlet Reach",
+                    "24680",
+                    WorldSize::Large,
+                    Difficulty::Expert,
+                    WorldEvil::Crimson,
+                ),
+                (
+                    "Willow Cove",
+                    "13579",
+                    WorldSize::Small,
+                    Difficulty::Journey,
+                    WorldEvil::Corruption,
+                ),
+            ] {
+                let form = &mut menu.world_create;
+                form.name = name.into();
+                form.seed = seed.into();
+                form.set_size(size);
+                form.difficulty = difficulty;
+                form.set_evil(evil);
+                let mut summary = form.to_summary()?;
+                summary.hardmode = difficulty == Difficulty::Expert;
+                summary.favorite = difficulty == Difficulty::Classic;
+                menu.worlds.push(summary);
+            }
+            menu.world_create.name = "Emerald Vale".into();
+            menu.world_create.difficulty = Difficulty::Classic;
+            menu.world_create.set_size(WorldSize::Medium);
+            menu.world_gen
+                .world_name
+                .clone_from(&menu.world_create.name);
+            menu.world_gen
+                .update(0.64, "Growing lush jungle and living trees...", 0.38);
+            menu.multiplayer_mode = Some(MultiplayerMode::JoinViaIp);
+            menu.multiplayer.status_message = "Ready to connect to 127.0.0.1:7777".into();
+            menu.settings_tab = SettingsTab::Volume;
+            let mut settings = Settings::new();
+            settings.audio.set_music_volume(0.68);
+            settings.audio.set_sound_volume(0.86);
+            settings.audio.set_ambient_volume(0.42);
+
+            let mut achievements = AchievementsUiState::new();
+            for def in AchievementsUiState::catalog().iter().take(52) {
+                achievements.unlock(def.id);
+            }
+            achievements.add_progress("GELATIN_WORLD_TOUR", 15);
+            achievements.selected_id = Some("GELATIN_WORLD_TOUR");
+            achievements.scroll_offset = 50;
+
+            let mut bestiary = BestiaryUiState::new_with_vanilla_core();
+            for entry in &mut bestiary.entries {
+                entry.kills = if entry.is_boss { 3 } else { 54 };
+            }
+            bestiary.selected_npc_id = Some(EYE);
+            let mut journey = JourneyPowersUiState::new();
+            journey.set_enabled_in_world(true);
+            journey.set_active_tab(JourneyTab::Duplication);
+            for item in session.player.inventory.slots.iter().flatten() {
+                journey.unlocked_items.push(DuplicationEntry::new(
+                    item.item_id.get(),
+                    format!("Item {}", item.item_id.get()),
+                    item.max_stack,
+                    DuplicationCategory::Misc,
+                ));
+            }
+            Ok(Self {
+                menu,
+                settings,
+                achievements,
+                bestiary,
+                journey,
+            })
+        }
+
+        fn paint(&self, background: &RgbaImage, cache: &mut TextureCache) -> RgbaImage {
+            let mut image = background.clone();
+            render_screen(
+                &mut image,
+                cache,
+                &ScreenRenderContext {
+                    menu: &self.menu,
+                    settings: &self.settings,
+                    achievements: &self.achievements,
+                    bestiary: &self.bestiary,
+                    journey: &self.journey,
+                    pointer: Vec2::ZERO,
+                    tick: TICK,
+                },
+            );
+            image
+        }
+
+        fn menus(
+            &mut self,
+            dir: &Path,
+            background: &RgbaImage,
+            cache: &mut TextureCache,
+        ) -> AppResult<()> {
+            use AppScreen::*;
+            for (screen, file) in [
+                (MainMenu, "01_title_menu.png"),
+                (CharacterSelect, "02_character_select.png"),
+                (CharacterCreate, "03_character_create.png"),
+                (WorldSelect, "04_world_select.png"),
+                (WorldCreate, "05_world_create.png"),
+                (WorldGenProgress, "06_worldgen_progress.png"),
+                (MultiplayerConnect, "07_multiplayer_menu.png"),
+                (Settings, "08_settings_menu.png"),
+                (Achievements, "09_achievements_screen.png"),
+            ] {
+                self.menu.screen = screen;
+                save(dir, file, &self.paint(background, cache))?;
+            }
+            self.menu.screen = InGame;
+            Ok(())
+        }
+    }
+
+    fn equip(session: &mut GameSession) -> AppResult<()> {
+        demo::stock_hotbar(session)?;
+        demo::stock_inventory(session)?;
+        let inv = &mut session.player.inventory;
+        let gear = |id| -> AppResult<_> { Ok(Some(ItemStack::new(ItemId::new(id)?, 1, 1))) };
+        let mut blade = ItemStack::new(ItemId::new(BLADE)?, 1, 1);
+        blade.prefix = Some(PrefixId::new(81)?);
+        inv.slots[0] = Some(blade);
+        inv.select_hotbar(0);
+        inv.accessories[0] = gear(492)?;
+        for (slot, id) in inv.vanity_armor.iter_mut().zip([92, 83, 79]) {
+            *slot = gear(id)?;
+        }
+        for (slot, id) in inv.dye.iter_mut().zip(1007..1013) {
+            *slot = gear(id)?;
+        }
+        Ok(())
+    }
+
+    fn blade_info(session: &GameSession) -> AppResult<TooltipItemInfo> {
+        let blade = session.player.inventory.slots[0].ok_or("missing sample sword")?;
+        let prefix = blade
+            .prefix
+            .and_then(prefix_stats)
+            .ok_or("missing Legendary prefix")?;
+        let def = session.catalog().and_then(|c| c.item(blade.item_id));
+        let percent = |mult: f32| ((mult - 1.) * 100.).round() as i16;
+        let modifiers = [
+            (percent(prefix.damage_mult), "damage"),
+            (percent(prefix.speed_mult), "speed"),
+            (prefix.crit_bonus, "critical strike chance"),
+            (percent(prefix.size_mult), "size"),
+            (percent(prefix.knockback_mult), "knockback"),
+        ];
+        Ok(TooltipItemInfo {
+            item_id: blade.item_id.get(),
+            name: "Terra Blade".into(),
+            prefix_name: Some(prefix.name.into()),
+            stack: 1,
+            rarity: def.map_or(8, |d| d.rare).saturating_add(2).min(11),
+            damage: (def.map_or(85, |d| d.damage) as f32 * prefix.damage_mult).round() as i32,
+            damage_class: DamageClass::Melee,
+            crit_chance: 4 + i32::from(def.map_or(0, |d| d.crit)) + i32::from(prefix.crit_bonus),
+            use_time: (f32::from(def.map_or(18, |d| d.use_time)) / prefix.speed_mult).round()
+                as u16,
+            knockback: def.map_or(6.5, |d| d.knockback) * prefix.knockback_mult,
+            value_copper: (def.map_or(1_000_000, |d| d.value) as f32 * prefix.value_mult).round()
+                as u64,
+            prefix_modifiers: modifiers
+                .into_iter()
+                .map(|(n, label)| PrefixModifierLine {
+                    text: format!("{n:+}% {label}"),
+                    positive: n > 0,
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn effects(
+        image: &mut RgbaImage,
+        cache: &mut TextureCache,
+        camera: Camera2D,
+        particles: &mut ParticleSystem,
+    ) {
+        // Advance the seeded bursts through their fade-in before capturing.
+        for _ in 0..9 {
+            particles.dust.step();
+        }
+        render_all_vfx(
+            image,
+            cache,
+            &VfxCamera {
+                origin_world: camera.screen_to_world(Vec2::ZERO),
+                zoom: camera.zoom,
+                viewport_width: image.width,
+                viewport_height: image.height,
+            },
+            particles,
+        );
+    }
+
+    fn battle(
+        dir: &Path,
+        driver: &mut GameDriver,
+        ui: &mut PlayUi,
+        header: &WorldHeader,
+        cache: &mut TextureCache,
+        mobile: bool,
+    ) -> AppResult<()> {
+        let viewport = if mobile { MOBILE } else { DESKTOP };
+        driver.set_viewport(viewport);
+        driver.touch.set_layout(touch_layout(viewport));
+        let center = player_center(&driver.session);
+        // The minimap occupies a larger fraction of the mobile viewport.
+        let camera = Camera2D::new(
+            center + Vec2::new(if mobile { 86. } else { 14. }, -42.),
+            if mobile { 1.5 } else { 2. },
+            viewport,
+        );
+        driver.camera = camera;
+        ui.update(driver, mobile, Vec2::ZERO);
+        let mut image = render_world(&driver.session.world, header, camera, cache)?;
+        let mut entities = EntityScene::from_session(&driver.session);
+        // Draw only the compact hotbar here. The full HUD owns both resource meters.
+        if let Some(hotbar) = &mut entities.hud {
+            hotbar.max_life = 0;
+            hotbar.max_mana = 0;
+        }
+        entities.live.tick = TICK;
+        entities.live.flying = true;
+        let player = &mut entities.players[0];
+        player.light = [1.; 3];
+        player.facing_right = true;
+        player.position.y -= 18.;
+        let boss = center + Vec2::new(110., -100.);
+        entities.npcs.push(NpcVisual {
+            npc_id: EYE,
+            position: boss - Vec2::new(55., 55.),
+            size: Vec2::new(110., 110.),
+            facing_right: false,
+            frame: 1,
+            frame_count: 6,
+            tint: Color::WHITE,
+            hp_ratio: None,
+            light: [1.; 3],
+        });
+        entities.live.npc_angles.push(0.92);
+        let mut particles = ParticleSystem::new();
+        let mut rng = ParticleRng::new(TICK);
+        for offset in [
+            Vec2::new(30., -43.),
+            Vec2::new(52., -59.),
+            Vec2::new(74., -75.),
+        ] {
+            let position = center + offset;
+            entities.projectiles.push(ProjectileVisual {
+                projectile_id: 15,
+                position,
+                light: [1.; 3],
+            });
+            particles.dust.spawn_torch_sparks(position, &mut rng);
+        }
+        particles
+            .combat_text
+            .spawn(CombatTextKind::CritEnemy, 196, boss - Vec2::new(44., 54.));
+        render_entity_scene(&mut image, &camera, cache, &entities)?;
+        effects(&mut image, cache, camera, &mut particles);
+
+        let rows = [
+            (0, "Time", "12:00 PM"),
+            (3, "Enemies", "6 nearby"),
+            (5, "Damage", "294 DPS"),
+        ]
+        .map(|(icon_id, label, value)| InfoAccessoryRow {
+            icon_id,
+            label: label.into(),
+            value: value.into(),
+        });
+        let lines = [
+            ("A goblin army has arrived!", Color::rgb(201, 149, 255)),
+            ("Eye of Cthulhu has awoken!", Color::rgb(255, 151, 196)),
+        ]
+        .map(|(text, color)| ChatLine {
+            text: text.into(),
+            color,
+            ttl_ticks: 480,
+        });
+        let hud = HudOverlayView {
+            life: 417,
+            max_life: 460,
+            mana: 168,
+            max_mana: 200,
+            life_fruit: 12,
+            selected_item_name: "Legendary Terra Blade",
+            buffs: if mobile {
+                &[]
+            } else {
+                &[(1, 3600), (2, 10560), (3, 4920), (5, 7200), (26, 19080)]
+            },
+            boss_bar: Some(BossBarView {
+                name: "Eye of Cthulhu",
+                head_id: 0,
+                health: 1792,
+                max_health: 2800,
+            }),
+            event_bar: (!mobile).then_some(EventBarView {
+                title: "Goblin Army",
+                progress: 0.47,
+                ..Default::default()
+            }),
+            info_rows: if mobile { &[] } else { &rows },
+            ..Default::default()
+        };
+        let play = ui.scene(driver);
+        let scene = FullUiScene {
+            hud: Some(hud),
+            minimap: play.minimap,
+            touch_layout: play.touch_layout,
+            chat: (!mobile).then_some(ChatBoxView {
+                lines: &lines,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        render_full_ui(&mut image, cache, &scene)?;
+        if mobile {
+            return save(dir, "17_mobile_touch_hud.png", &image);
+        }
+        save(dir, "10_gameplay_hud_boss.png", &image)?;
+        render_full_ui(
+            &mut image,
+            cache,
+            &FullUiScene {
+                death: Some(DeathOverlayView {
+                    message: "You were slain...",
+                    coins_dropped_copper: 34_286,
+                    respawn_seconds: 12,
+                }),
+                ..Default::default()
+            },
+        )?;
+        save(dir, "16_death_screen.png", &image)
+    }
+
+    fn inventory(
+        dir: &Path,
+        driver: &GameDriver,
+        ui: &PlayUi,
+        background: &RgbaImage,
+        cache: &mut TextureCache,
+    ) -> AppResult<()> {
+        let inv = &driver.session.player.inventory;
+        let tooltip = build_item_tooltip(&blade_info(&driver.session)?, TICK);
+        let play = ui.scene(driver);
+        let vanity: Vec<_> = inv
+            .vanity_armor
+            .iter()
+            .chain(&inv.vanity_accessories)
+            .copied()
+            .collect();
+        let equipment = EquipmentPanelView {
+            defense: 16,
+            armor: &inv.armor,
+            accessories: &inv.accessories,
+            vanity: &vanity,
+            dye: &inv.dye,
+            housing_npcs: &[
+                (1, "Guide", true),
+                (2, "Merchant", true),
+                (3, "Nurse", true),
+                (5, "Dryad", true),
+                (9, "Goblin Tinkerer", true),
+            ],
+            ..Default::default()
+        };
+        for (tab, file) in [
+            (EquipmentTab::Armor, "11_inventory_crafting_tooltip.png"),
+            (EquipmentTab::Housing, "12_housing_and_equipment.png"),
+        ] {
+            let mut image = background.clone();
+            let mut scene = FullUiScene {
+                inventory: play.inventory,
+                crafting: play.crafting,
+                minimap: play.minimap,
+                equipment: Some(EquipmentPanelView { tab, ..equipment }),
+                quick_buttons: Some(QuickButtonsView {
+                    journey: true,
+                    trash: inv.trash_slot,
+                }),
+                tooltip: (tab == EquipmentTab::Armor).then_some(&tooltip),
+                ..Default::default()
+            };
+            if let Some(bag) = &mut scene.inventory {
+                bag.hovered_slot = scene.tooltip.map(|_| inv.selected_hotbar);
+                bag.cursor_screen = Vec2::new(555., 125.);
+            }
+            render_full_ui(&mut image, cache, &scene)?;
+            save(dir, file, &image)?;
+        }
+        Ok(())
+    }
+
+    fn shop(
+        dir: &Path,
+        driver: &mut GameDriver,
+        ui: &mut PlayUi,
+        terrain: &RgbaImage,
+        cache: &mut TextureCache,
+    ) -> AppResult<()> {
+        let mut template = vanilla_template(NpcId::new(107)?);
+        template.friendly = true;
+        template.width = 18.;
+        template.height = 40.;
+        let mut goblin = Npc::new(
+            template,
+            driver.session.player.body.position + Vec2::new(56., 2.),
+        );
+        goblin.on_ground = true;
+        goblin.direction = -1;
+        let pointer = driver.camera.world_to_screen(goblin.center());
+        driver.session.npcs.spawn(goblin).ok_or("NPC pool full")?;
+        if !ui.interact_world(driver, pointer) {
+            return Err("could not open the Goblin Tinkerer shop".into());
+        }
+        ui.update(driver, false, pointer);
+        let mut image = terrain.clone();
+        let mut entities = EntityScene::from_session(&driver.session);
+        entities.hud = None;
+        entities.players[0].light = [1.; 3];
+        for npc in &mut entities.npcs {
+            npc.light = [1.; 3];
+        }
+        render_entity_scene(&mut image, &driver.camera, cache, &entities)?;
+        let blade = driver.session.player.inventory.slots[0].ok_or("missing reforge item")?;
+        let value = driver
+            .session
+            .catalog()
+            .and_then(|c| c.item(blade.item_id))
+            .map_or(1_000_000, |d| d.value.max(0) as u32);
+        let play = ui.scene(driver);
+        let scene = FullUiScene {
+            inventory: play.inventory,
+            shop: play.shop,
+            minimap: play.minimap,
+            reforge: Some(ReforgePanelView {
+                item: Some(blade),
+                cost_copper: u64::from(reforge_cost_copper(value, blade.prefix, 1.)),
+                prefix_preview: "Legendary Terra Blade",
+            }),
+            ..Default::default()
+        };
+        if scene.shop.is_none_or(|s| s.items.is_empty()) {
+            return Err("Goblin Tinkerer shop has no stock".into());
+        }
+        render_full_ui(&mut image, cache, &scene)?;
+        save(dir, "13_npc_shop_reforge.png", &image)
+    }
+
+    fn cavern(
+        dir: &Path,
+        session: &mut GameSession,
+        header: &WorldHeader,
+        cache: &mut TextureCache,
+    ) -> AppResult<()> {
+        // Keep the save's rock and walls around a small, reproducible lighting
+        // test chamber. Two stone basins isolate the liquids from the torch.
+        let x = session
+            .player
+            .spawn
+            .x
+            .clamp(15, (header.width - 16).max(15));
+        let y = (session.rock_y + session.underworld_y) / 2;
+        let stone = TileId::new(1)?;
+        let torch = TileId::new(4)?;
+        for dx in -15i32..=15 {
+            let distance = dx.abs();
+            let depth = match distance {
+                5 | 13 => 1,
+                6 | 12 => 2,
+                7..=11 => 3,
+                _ => 0,
+            };
+            let roof = -9 + distance * distance / 32;
+            for dy in roof..=depth + 1 {
+                let cell = session
+                    .world
+                    .get_mut(IVec2::new(x + dx, y + dy))
+                    .ok_or("insufficient room for lighting preview")?;
+                *cell = TileCell {
+                    wall: cell.wall,
+                    ..Default::default()
+                };
+                if dy > depth || (depth == 0 && dy >= 0) {
+                    cell.active = Some(stone);
+                } else if dy >= 0 {
+                    cell.liquid_kind = if dx < 0 {
+                        LiquidKind::Lava
+                    } else {
+                        LiquidKind::Shimmer
+                    };
+                    cell.liquid_amount = if dy == 0 { 155 } else { 255 };
+                } else if dy == -1 && dx == -2 {
+                    cell.active = Some(torch);
+                }
+            }
+        }
+        let feet = Vec2::new(x as f32 * TILE_SIZE_PX, y as f32 * TILE_SIZE_PX);
+        let camera = Camera2D::new(feet - Vec2::new(0., 40.), 2., DESKTOP);
+        let mut entities = EntityScene::from_session(session);
+        entities.hud = None;
+        entities.npcs.clear();
+        entities.players[0].position = feet - Vec2::new(10., 42.);
+        entities.players[0].held_item = Some(8);
+        entities.players[0].light = [1., 0.84, 0.61];
+        let mut particles = ParticleSystem::new();
+        let mut rng = ParticleRng::new(TICK);
+        particles
+            .dust
+            .spawn_torch_sparks(feet - Vec2::new(24., 14.), &mut rng);
+        for i in 6..=12 {
+            particles.dust.spawn_shimmer_sparkles(
+                feet + Vec2::new(i as f32 * TILE_SIZE_PX, 0.),
+                3,
+                &mut rng,
+            );
+        }
+        // Exercise GPU scene compilation with the same snapshot. The PNG
+        // remains software-rendered so the audit needs no window or device.
+        let frame = GpuSceneCompiler::new().compile_frame(
+            &session.world,
+            header,
+            camera,
+            DESKTOP,
+            cache,
+            Some(&entities),
+        )?;
+        println!("Cavern ({x}, {y}), {} GPU quads", frame.quad_count());
+        let mut image = render_world(&session.world, header, camera, cache)?;
+        render_entity_scene(&mut image, &camera, cache, &entities)?;
+        effects(&mut image, cache, camera, &mut particles);
+        save(dir, "18_cavern_torch_lighting.png", &image)
+    }
+
+    pub(super) fn run(
+        opts: &Options,
+        mut session: GameSession,
+        mut header: WorldHeader,
+    ) -> AppResult<()> {
+        let dir = &opts.out;
+        let mut cache = TextureCache::new(&opts.content);
+        cache.ui("Logo")?;
+        for font in [
+            VanillaFont::MouseText,
+            VanillaFont::ItemStack,
+            VanillaFont::DeathText,
+            VanillaFont::CombatText,
+            VanillaFont::CombatCrit,
+        ] {
+            cache
+                .font_cache()
+                .get(font)
+                .ok_or_else(|| format!("cannot load {font:?} SpriteFont"))?;
+        }
+        fs::create_dir_all(dir)?;
+        println!(
+            "Screen audit for {} (seed {}, release {})",
+            header.name,
+            header.seed,
+            tr_core::CUR_RELEASE
+        );
+        let spawn = session.player.spawn;
+        if !session.world.bounds().contains(spawn) {
+            return Err("spawn outside world".into());
+        }
+        // A valid spawn need not have a flat two-tile ledge. In that case
+        // retain the spawn position supplied by world_to_session.
+        if let Ok(feet) = demo::ground(&session, IVec2::new(spawn.x + 1, spawn.y)) {
+            session.player.body.position = feet - Vec2::new(10., 42.);
+        }
+        equip(&mut session)?;
+        header.daytime = true;
+        header.time = 27000.;
+        session.events.day_time = true;
+        session.events.time = header.time;
+        let center = player_center(&session);
+        let mut screens = Screens::samples(&session)?;
+        let menu_camera = Camera2D::new(center - Vec2::new(0., 115.), 2., DESKTOP);
+        let backdrop = render_world(&session.world, &header, menu_camera, &mut cache)?;
+        screens.menus(dir, &backdrop, &mut cache)?;
+
+        let mut ui = PlayUi::new(&session);
+        let mut driver = GameDriver::with_viewport(session, DESKTOP);
+        driver.ui.map.set_mode(MapMode::Minimap);
+        battle(dir, &mut driver, &mut ui, &header, &mut cache, false)?;
+        battle(dir, &mut driver, &mut ui, &header, &mut cache, true)?;
+
+        driver.set_viewport(DESKTOP);
+        // Keep the player and vendor between the action column and the map.
+        driver.camera = Camera2D::new(center - Vec2::new(108., 32.), 2., DESKTOP);
+        driver.ui.inventory.open = true;
+        ui.update(&mut driver, false, Vec2::ZERO);
+        let terrain = render_world(&driver.session.world, &header, driver.camera, &mut cache)?;
+        let mut background = terrain.clone();
+        let mut entities = EntityScene::from_session(&driver.session);
+        entities.hud = None;
+        entities.players[0].light = [1.; 3];
+        render_entity_scene(&mut background, &driver.camera, &mut cache, &entities)?;
+        inventory(dir, &driver, &ui, &background, &mut cache)?;
+        shop(dir, &mut driver, &mut ui, &terrain, &mut cache)?;
+        screens.bestiary.open = true;
+        save(
+            dir,
+            "14_bestiary_panel.png",
+            &screens.paint(&background, &mut cache),
+        )?;
+        screens.bestiary.open = false;
+        screens.journey.open();
+        save(
+            dir,
+            "15_journey_powers.png",
+            &screens.paint(&background, &mut cache),
+        )?;
+        cavern(dir, &mut driver.session, &header, &mut cache)
     }
 }
 
@@ -1425,6 +2166,56 @@ mod tests {
         let args =
             format!("render-world --world demo.wld --content-dir Content --out demo.png {flags}");
         Options::parse(args.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn screen_audit_accepts_scoped_paths_and_optional_tables() {
+        let parse_cmd = |cmd: &str| Options::parse(cmd.split_whitespace().map(OsString::from));
+        let base = "screen-audit --content Content --world sample.wld --out-dir shots";
+        for suffix in [
+            "",
+            " --catalog catalog.trcat",
+            " --recipes recipes.trrec",
+            " --catalog catalog.trcat --recipes recipes.trrec",
+        ] {
+            let opts = parse_cmd(&format!("{base}{suffix}")).unwrap();
+            assert_eq!(opts.content, PathBuf::from("Content"));
+            assert_eq!(opts.out, PathBuf::from("shots"));
+            assert_eq!((opts.width, opts.height), (1280, 720));
+            let Source::Demo {
+                world,
+                catalog,
+                recipes,
+                mode: Demo::Audit,
+            } = opts.source
+            else {
+                panic!("expected screen audit");
+            };
+            assert_eq!(world, PathBuf::from("sample.wld"));
+            assert_eq!(
+                catalog,
+                suffix
+                    .contains("--catalog")
+                    .then(|| PathBuf::from("catalog.trcat"))
+            );
+            assert_eq!(
+                recipes,
+                suffix
+                    .contains("--recipes")
+                    .then(|| PathBuf::from("recipes.trrec"))
+            );
+        }
+        for bad in [
+            "screen-audit --content c --world w",
+            "screen-audit --world w --out-dir o",
+            "screen-audit --content c --out-dir o",
+            "screen-audit --content c --world w --out o",
+            "screen-audit --content c --world w --out-dir o --mobile",
+            "screen-audit --content c --world w --out-dir o --width 42",
+            "play-demo --content c --world w --out-dir o",
+        ] {
+            assert!(parse_cmd(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

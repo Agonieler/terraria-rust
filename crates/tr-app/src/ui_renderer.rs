@@ -1637,13 +1637,17 @@ impl Panels<'_> {
         outline(self.image, r, GOLD);
     }
 
-    fn bars(&mut self, hud: HudOverlayView<'_>) -> io::Result<()> {
+    fn bars(&mut self, hud: HudOverlayView<'_>, touch_active: bool) -> io::Result<()> {
         let w = self.image.width;
         let h = (self.image.height / 6).min(76);
         let y = (self.image.height - h) as i32;
         let height = h.saturating_sub(6);
         if let Some(b) = hud.boss_bar {
-            let width = (w / 2).min(516);
+            let width = if touch_active {
+                (w * 2 / 5).min(380)
+            } else {
+                (w / 2).min(516)
+            };
             let r = Rect::new(((w - width) / 2) as i32, y, width, height);
             self.panel(r, GOLD)?;
             let body = inset(r, 6);
@@ -2199,7 +2203,7 @@ pub fn render_full_ui(
         panels.resources(&l, v)?;
         panels.buffs(&l, v)?;
         panels.info(&l, ui, v)?;
-        panels.bars(v)?;
+        panels.bars(v, ui.touch_layout.is_some())?;
     }
     if let Some(v) = inventory {
         let pos = v.cursor_screen;

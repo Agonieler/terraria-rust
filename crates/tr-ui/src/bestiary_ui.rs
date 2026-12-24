@@ -626,8 +626,8 @@ fn vanilla_bestiary_cards() -> Vec<BestiaryNpcCard> {
             ],
             drops: vec![
                 drop_entry(56, "Demonite Ore", 100.0, 30, 87),
-                drop_entry(3953, "Binoculars", 2.5, 1, 1),
-                drop_entry(1358, "Eye of Cthulhu Trophy", 10.0, 1, 1),
+                drop_entry(1299, "Binoculars", 2.5, 1, 1),
+                drop_entry(1360, "Eye of Cthulhu Trophy", 10.0, 1, 1),
             ],
         },
         BestiaryNpcCard {

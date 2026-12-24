@@ -1,19 +1,19 @@
 //! Shared play and preview UI. Draws and pointer interactions use exactly
 //! the same view, including the filtered recipe indices and scroll offset.
 
-use crate::texture_cache::TextureCache;
 use crate::{
     game_driver::{DriverSound, GameDriver, player_center, world_to_tile},
-    ui_renderer::{
-        ChestPanelView, CraftingEntryView, CraftingPanelView, FullUiScene, InventoryView,
-        MenuButtonView, MenuOverlayView, MinimapView, NpcShopPanelView, ShopItemView,
-        hit_test_chest_slot, hit_test_crafting_slot, hit_test_inventory_slot, hit_test_menu_button,
-        hit_test_shop_slot, render_full_ui,
-    },
+    save_manager::SaveManager,
+    texture_cache::TextureCache,
+    ui_renderer::*,
+    ui_screens::{ScreenHit, ScreenRenderContext, hit_test_screen, render_screen},
 };
-use tr_core::{IVec2, NpcId, Rect, Vec2};
-use tr_render::software::{RgbaImage, Sprite};
+use std::path::{Path, PathBuf};
+use tr_core::{Color, IVec2, ItemId, NpcId, Rect, Vec2};
+use tr_render::software::RgbaImage;
 use tr_sim::{
+    achievements::ResearchCategory,
+    combat::DifficultyMode,
     inventory::{HOTBAR_SLOTS, ItemStack, MAIN_SLOTS, PlayerInventory, TOTAL_INVENTORY_SLOTS},
     npc::NpcAiStyle,
     npc_dialogue::{PrefixCategory, npc_greeting, prefix_stats, reforge_cost_copper},
@@ -23,12 +23,24 @@ use tr_sim::{
 };
 use tr_ui::{
     ButtonAction, ButtonConfig, ControlLayout, MapMode, StickConfig,
+    achievements_ui::AchievementsUiState,
+    bestiary_ui::BestiaryUiState,
+    hud::InfoAccessoryRow,
     inventory::CRAFTING_VISIBLE_RECIPES,
+    journey_ui::{
+        DuplicationCategory, DuplicationEntry, JourneyPowersUiState, JourneyUiCommand,
+        ResearchSlotState, TimeRate,
+    },
     map::{MapCellSample, MapDiscoveryGrid, render_minimap_rgba},
     menus::{
-        AppScreen, ChestPanelState, CursorStack, MenuAction, MenuController, MenuInput,
-        NpcActionButton, NpcDialogPanelState, ShopItem, left_click_slot, right_click_slot,
+        AppScreen, CHARACTER_NAME_MAX, CharacterColor, CharacterCreateState, ChatBoxState,
+        ChatLine, ChestPanelState, CursorStack, DeathOverlayState, EquipmentPanelState,
+        EquipmentTab, MenuAction, MenuController, MenuInput, MultiplayerMode, NpcActionButton,
+        NpcDialogPanelState, SaveTarget, ShopItem, WORLD_NAME_MAX, WORLD_SEED_MAX,
+        WorldCreateState, left_click_slot, right_click_slot,
     },
+    settings::Settings,
+    tooltip::{DamageClass, TooltipCard, TooltipItemInfo, build_item_tooltip},
 };
 
 /// Anchor the sticks and action buttons below the inventory and crafting rows.
@@ -78,12 +90,54 @@ struct OverlayState {
     selected: usize,
 }
 
-/// Operations that require the platform shell (files, world creation or exit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputTarget {
+    CharacterName,
+    WorldName,
+    WorldSeed,
+    MultiplayerHost,
+    MultiplayerPort,
+    MultiplayerPassword,
+    MaxPlayers,
+    BestiarySearch,
+    JourneySearch,
+    Chat,
+    CharacterRename,
+    WorldRename,
+    ChestName,
+}
+
+/// Operations delegated to the platform shell.
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlayRequest {
     NewSmallWorld,
     SaveAndQuit,
     Quit,
+    LoadCharacterAndWorld {
+        player_path: Option<PathBuf>,
+        world_path: PathBuf,
+    },
+    CreateCharacter(CharacterCreateState),
+    CreateWorld(WorldCreateState),
+    DeleteCharacter(PathBuf),
+    DeleteWorld(PathBuf),
+    ToggleFavorite(PathBuf),
+    Rename {
+        save: SaveTarget,
+        name: String,
+    },
+    CheckContent(PathBuf),
+    ConnectMultiplayer {
+        host: String,
+        port: u16,
+        password: String,
+    },
+    SendChat(String),
+    ApplyAudioVolumes {
+        master: f32,
+        music: f32,
+        sfx: f32,
+    },
 }
 
 pub struct PlayUi {
@@ -93,9 +147,35 @@ pub struct PlayUi {
     entries: Vec<CraftingEntryView>,
     cursor: Option<ItemStack>,
     selected: usize,
-    menu: MenuController,
+    pub achievements: AchievementsUiState,
+    pub bestiary: BestiaryUiState,
+    pub journey: JourneyPowersUiState,
+    pub equipment: EquipmentPanelState,
+    pub chat: ChatBoxState,
+    pub death: DeathOverlayState,
+    pub settings: Settings,
+    pub hovered_tooltip: Option<TooltipCard>,
+    pub active_text_field: Option<TextInputTarget>,
+    pub menu: MenuController,
+    loadouts: [PlayerInventory; 3],
+    pub(crate) gear: [Option<ItemStack>; 5],
+    pub(crate) gear_dyes: [Option<ItemStack>; 5],
+    vanity: Vec<Option<ItemStack>>,
+    housing: Vec<(u16, &'static str, bool)>,
+    pins: Vec<MapPinView<'static>>,
+    buffs: Vec<(u16, u32)>,
+    info: Vec<InfoAccessoryRow>,
+    item_name: String,
+    bosses: Vec<tr_sim::session::BossBarSnapshot>,
+    guide_sample: Option<ItemStack>,
+    guide_entries: Vec<CraftingEntryView>,
+    guide_scroll: usize,
+    reforge_cost: u64,
+    previous_tick: u64,
+    animation: u64,
+    rename: Option<(SaveTarget, String)>,
+    copied_seed: Option<String>,
     world_name: String,
-    buttons: Vec<MenuButtonView<'static>>,
     request: Option<PlayRequest>,
     touch_override: Option<bool>,
     chest: ChestPanelState,
@@ -120,12 +200,43 @@ impl PlayUi {
             entries: Vec::new(),
             cursor: None,
             selected: 0,
+            achievements: AchievementsUiState::new(),
+            bestiary: BestiaryUiState::new_with_vanilla_core(),
+            journey: {
+                let mut ui = JourneyPowersUiState::new();
+                ui.set_enabled_in_world(session.difficulty == DifficultyMode::Journey);
+                ui
+            },
+            equipment: EquipmentPanelState::default(),
+            chat: ChatBoxState::default(),
+            death: DeathOverlayState::default(),
+            settings: Settings::default(),
+            hovered_tooltip: None,
+            active_text_field: None,
+            loadouts: std::array::from_fn(|_| PlayerInventory::new()),
+            gear: [None; 5],
+            gear_dyes: [None; 5],
+            vanity: Vec::new(),
+            housing: Vec::new(),
+            pins: Vec::new(),
+            buffs: Vec::new(),
+            info: Vec::new(),
+            item_name: String::new(),
+            bosses: Vec::new(),
+            guide_sample: None,
+            guide_entries: Vec::new(),
+            guide_scroll: 0,
+            reforge_cost: 0,
+            previous_tick: session.tick,
+            animation: 0,
+            rename: None,
+            copied_seed: None,
             menu: MenuController {
                 screen: AppScreen::InGame,
+                home: AppScreen::MainMenu,
                 ..Default::default()
             },
             world_name: String::new(),
-            buttons: Vec::new(),
             request: None,
             touch_override: None,
             chest: ChestPanelState::default(),
@@ -142,11 +253,15 @@ impl PlayUi {
     /// Update discovery even when the map is closed. Returning false lets
     /// the shell reuse the GPU overlay without another CPU draw or upload.
     pub fn update(&mut self, driver: &mut GameDriver, mobile: bool, pointer: Vec2) -> bool {
-        if (driver.paused && self.screen() == AppScreen::InGame)
-            || (!driver.paused && self.screen() == AppScreen::Pause)
-        {
-            self.menu.handle_back();
+        if driver.paused && self.screen() == AppScreen::InGame {
+            self.set_screen(AppScreen::Pause);
         }
+        driver.paused = self.screen() != AppScreen::InGame;
+        self.animation = self.animation.wrapping_add(1);
+        self.menu.advance_credits(1);
+        self.settings.clone_from(&driver.ui.settings);
+        self.apply_journey(driver);
+        self.sync_overlay(driver);
         if self.panel_open() && (!driver.ui.inventory.open || !self.in_reach(&driver.session)) {
             self.close_panel(driver);
         }
@@ -177,20 +292,7 @@ impl PlayUi {
                 .recipes
                 .available_recipes(items, env)
                 .into_iter()
-                .map(|recipe_index| {
-                    let recipe = &session.recipes.recipes()[recipe_index];
-                    CraftingEntryView {
-                        recipe_index,
-                        output_item: recipe.output_item.get(),
-                        output_stack: recipe.output_count,
-                        ingredients: recipe
-                            .ingredients
-                            .iter()
-                            .map(|i| (i.item_id.get(), i.count))
-                            .collect(),
-                        can_craft: true,
-                    }
-                })
+                .map(|recipe_index| recipe_view(session, recipe_index, true))
                 .collect();
             inventory.set_recipe_count(self.entries.len());
         }
@@ -206,18 +308,6 @@ impl PlayUi {
             .map
             .is_visible()
             .then_some((mode, tile, session.tick / 12));
-        if self.screen() != AppScreen::InGame {
-            self.refresh_buttons();
-            if self
-                .last
-                .as_ref()
-                .is_some_and(|s| s.menu.0 == self.screen() && s.pointer != pointer)
-                && let Some(i) = self.menu_hit(driver.viewport, pointer)
-            {
-                self.menu.selection = i;
-                self.refresh_buttons();
-            }
-        }
         if self.npc.active {
             self.refresh_shop(session);
         }
@@ -237,33 +327,113 @@ impl PlayUi {
                 )
             }),
             map,
-            pointer: if inventory.open || driver.paused {
-                pointer
-            } else {
-                Vec2::ZERO
-            },
+            pointer,
             cursor: self.cursor,
             bag,
             scroll: offset,
             selected: self.selected,
         };
-        if self.last.as_ref() == Some(&state) {
-            return false;
-        }
+        let changed = self.last.as_ref() != Some(&state);
         if map.is_some() && self.last.as_ref().and_then(|old| old.map) != map {
             self.map = draw_map(session, mode, tile, &self.discovery);
         }
         self.last = Some(state);
-        true
+        let tooltip = if self.screen() == AppScreen::InGame && !self.modal() && !self.death.active {
+            self.tooltip_at(driver, pointer)
+        } else {
+            None
+        };
+        let dirty = tooltip != self.hovered_tooltip;
+        self.hovered_tooltip = tooltip;
+        changed
+            || dirty
+            || self.screen() != AppScreen::InGame
+            || self.modal()
+            || driver.ui.inventory.open
+            || self.chat.open
+            || self.death.active
+            || self.animation % 6 == 0
     }
 
     pub fn scene<'a>(&'a self, driver: &'a GameDriver) -> FullUiScene<'a> {
         let state = self.last.as_ref().expect("update play UI before drawing");
         let inventory = &driver.ui.inventory;
         if self.screen() != AppScreen::InGame {
-            return self.menu_scene();
+            return FullUiScene::default();
         }
+        let s = &driver.session;
+        let inv = &s.player.inventory;
+        let v = s.player.vitals;
+        let guide = self.npc.active_action == Some(NpcActionButton::Crafting);
+        let reforge = self.npc.active_action == Some(NpcActionButton::Reforge);
         let mut ui = FullUiScene {
+            hud: Some(HudOverlayView {
+                life: v.life.max(0) as u32,
+                max_life: v.max_life.max(0) as u32,
+                mana: v.mana.max(0) as u32,
+                max_mana: v.max_mana.max(0) as u32,
+                life_fruit: s.upgrades.life_fruits.min(20) as u8,
+                resource_style: self.settings.resource_bar_style,
+                selected_item_name: &self.item_name,
+                buffs: &self.buffs,
+                boss_bar: self.bosses.first().map(|b| BossBarView {
+                    name: b.name,
+                    head_id: b.boss_head_id,
+                    health: b.life.max(0) as u32,
+                    max_health: b.max_life.max(0) as u32,
+                }),
+                event_bar: s.active_event_bar().map(|e| EventBarView {
+                    title: e.name,
+                    progress: e.progress,
+                    wave: (e.wave != 0).then_some(e.wave),
+                    points: Some(e.points),
+                }),
+                info_rows: &self.info,
+                hotbar_locked: driver.ui.hud.extras.hotbar_locked,
+            }),
+            equipment: inventory.open.then_some(EquipmentPanelView {
+                tab: self.equipment.tab,
+                loadout_index: self.equipment.loadout_index,
+                defense: self.equipment.defense,
+                armor: &inv.armor,
+                accessories: &inv.accessories,
+                vanity: &self.vanity,
+                dye: if self.equipment.tab == EquipmentTab::Equipment {
+                    &self.gear_dyes
+                } else {
+                    &inv.dye
+                },
+                accessory_visible: &self.equipment.accessory_visible,
+                equipment: &self.gear,
+                housing_npcs: &self.housing,
+                housing_query_mode: self.equipment.housing_query_mode,
+            }),
+            chat: Some(ChatBoxView {
+                lines: &self.chat.messages,
+                open: self.chat.open,
+                input: &self.chat.input,
+            }),
+            death: self.death.active.then_some(DeathOverlayView {
+                message: &self.death.message,
+                coins_dropped_copper: self.death.coins_dropped_copper,
+                respawn_seconds: self.death.respawn_seconds,
+            }),
+            tooltip: self.hovered_tooltip.as_ref(),
+            reforge: (self.npc.active && reforge).then(|| ReforgePanelView {
+                item: self.reforge.map(|(_, item, _)| item),
+                cost_copper: self.reforge_cost,
+                prefix_preview: &self.npc.dialogue,
+            }),
+            guide_craft: (self.npc.active && guide).then_some(GuideCraftView {
+                sample_item: self.guide_sample,
+                recipes: &self.guide_entries,
+                scroll_offset: self.guide_scroll,
+            }),
+            map_pins: &self.pins,
+            quick_buttons: inventory.open.then_some(QuickButtonsView {
+                journey: s.difficulty == DifficultyMode::Journey,
+                trash: inv.trash_slot,
+            }),
             inventory: inventory.open.then_some(InventoryView {
                 inventory: &driver.session.player.inventory,
                 cursor_item: self.cursor,
@@ -301,7 +471,6 @@ impl PlayUi {
             }),
             menu: None,
             touch_layout: (state.mobile && !self.panel_open()).then_some(driver.touch.layout()),
-            ..Default::default()
         };
         let v = driver.viewport;
         let hovered = hit_test_inventory_slot(v.width, v.height, &ui, state.pointer);
@@ -313,11 +482,28 @@ impl PlayUi {
 
     /// Returns true if the press belongs to the UI and must not reach world input.
     pub fn click(&mut self, driver: &mut GameDriver, pos: Vec2, right: bool) -> bool {
-        if self.screen() != AppScreen::InGame {
-            if let Some(index) = self.menu_hit(driver.viewport, pos) {
-                self.menu.selection = index;
-                self.handle_menu_input(driver, MenuInput::Confirm);
+        if self.screen() != AppScreen::InGame || self.modal() {
+            let hit = hit_test_screen(
+                driver.viewport.width,
+                driver.viewport.height,
+                &self.context(pos),
+                pos,
+            );
+            if self.rename.is_some() {
+                self.finish_edit(driver, false);
+                return true;
             }
+            self.finish_edit(driver, false);
+            if let Some(hit) = hit {
+                self.screen_hit(driver, hit, right);
+            }
+            return true;
+        }
+        if self.chat.open || self.chest.rename_mode {
+            self.finish_edit(driver, false);
+            return true;
+        }
+        if driver.session.is_player_dead() {
             return true;
         }
         if self.last.is_none() {
@@ -331,12 +517,14 @@ impl PlayUi {
         let view_was_panel = self.panel_open();
         let view = self.scene(driver);
         if view.minimap.is_some_and(|map| map.fullscreen) {
-            driver.ui.map.set_mode(MapMode::Hidden);
+            self.map_click(driver, pos);
             return true;
         }
-        if let Some(index) = self.action_hit(driver, pos) {
-            self.panel_action(driver, index);
-        } else if let Some(index) = hit_test_chest_slot(w, h, &view, pos) {
+        if self.panel_click(driver, pos, right) {
+            return true;
+        }
+        let view = self.scene(driver);
+        if let Some(index) = hit_test_chest_slot(w, h, &view, pos) {
             if let Some(slot) = self
                 .chest
                 .open_chest
@@ -499,94 +687,631 @@ impl PlayUi {
     }
 
     pub fn show_title(&mut self, driver: &mut GameDriver, world_name: &str) {
-        self.world_name = world_name.to_owned();
-        self.menu.screen = AppScreen::Title;
-        self.menu.selection = 0;
+        self.set_world_name(world_name);
+        self.menu.set_content_available(true);
+        self.set_screen(AppScreen::MainMenu);
         driver.paused = true;
-        self.refresh_buttons();
     }
-
-    fn refresh_buttons(&mut self) {
-        let labels: &[&str] = match self.screen() {
-            AppScreen::Title => &["Play World", "New Small World", "Settings", "Quit"],
-            AppScreen::WorldSelect => &["Play", "Back"],
-            AppScreen::Settings => &["Toggle Touch Controls", "Back"],
-            AppScreen::Pause => &["Resume", "Save & Quit", "Toggle Touch Controls"],
-            _ => &[],
-        };
-        self.buttons.clear();
-        self.buttons
-            .extend(labels.iter().enumerate().map(|(i, label)| MenuButtonView {
-                label,
-                selected: i == self.menu.selection,
-            }));
+    pub fn set_world_name(&mut self, name: &str) {
+        self.world_name = name.to_owned();
     }
-
-    fn menu_scene(&self) -> FullUiScene<'_> {
-        let controls = if self.touch_enabled(self.last.as_ref().is_some_and(|s| s.mobile)) {
-            "Touch controls on"
-        } else {
-            "Touch controls off"
-        };
-        let (title, subtitle) = match self.screen() {
-            AppScreen::Title => ("Terraria Rust", "1.4.6.2   /   Release 329"),
-            AppScreen::WorldSelect => ("Select World", self.world_name.as_str()),
-            AppScreen::Settings => ("Settings", controls),
-            _ => ("Paused", controls),
-        };
-        FullUiScene {
-            menu: Some(MenuOverlayView {
-                title,
-                subtitle,
-                buttons: &self.buttons,
-            }),
-            ..Default::default()
-        }
+    pub fn set_touch_override(&mut self, value: Option<bool>) {
+        self.touch_override = value;
     }
-
-    fn menu_hit(&self, viewport: Rect, pos: Vec2) -> Option<usize> {
-        hit_test_menu_button(viewport.width, viewport.height, &self.menu_scene(), pos)
+    pub fn set_screen(&mut self, screen: AppScreen) {
+        self.menu.screen = screen;
+        self.menu.selection = 0;
+        self.menu.pending_delete = None;
+        self.menu.last_error = None;
+        self.active_text_field = None;
+        self.bestiary.open = false;
+        self.journey.close();
+        self.achievements.open = screen == AppScreen::Achievements;
+        self.chat.open = false;
     }
-
-    /// Both pointer activation and keyboard navigation use this transition path.
-    pub fn handle_menu_input(&mut self, driver: &mut GameDriver, input: MenuInput) {
-        use AppScreen::*;
-        let screen = self.screen();
-        let i = self.menu.selection;
-        let n = self.buttons.len().max(1);
-        match input {
-            MenuInput::Up => self.menu.selection = (i + n - 1) % n,
-            MenuInput::Down => self.menu.selection = (i + 1) % n,
-            MenuInput::Back if screen == InGame && self.panel_open() => self.close_panel(driver),
-            MenuInput::Back if screen == WorldSelect => self.menu.screen = Title,
-            MenuInput::Back => {
-                self.menu.handle_back();
+    pub fn selected_player_path(&self) -> Option<PathBuf> {
+        self.menu
+            .selected_character
+            .and_then(|i| self.menu.characters.get(i))
+            .map(|s| PathBuf::from(&s.path_hint))
+    }
+    pub fn sync_saves(&mut self, mgr: &SaveManager) {
+        let selected = self.selected_player_path();
+        match (mgr.list_character_summaries(), mgr.list_world_summaries()) {
+            (Ok(players), Ok(worlds)) => {
+                self.menu.characters = players;
+                self.menu.worlds = worlds;
+                self.menu.selected_character = selected.and_then(|p| {
+                    self.menu
+                        .characters
+                        .iter()
+                        .position(|s| Path::new(&s.path_hint) == p)
+                });
+                self.menu.selected_world = None;
+                self.menu.selection = self
+                    .menu
+                    .selection
+                    .min(self.menu.option_count().saturating_sub(1));
             }
-            MenuInput::Confirm => match (screen, i) {
-                // Play already has a character and one world supplied by the shell.
-                (Title, 0) => self.menu.screen = WorldSelect,
-                (Title, 1) => self.request = Some(PlayRequest::NewSmallWorld),
-                (WorldSelect, 0) => self.menu.screen = InGame,
-                (WorldSelect, _) => self.menu.screen = Title,
-                (Pause, 2) | (Settings, 0) => {
-                    let mobile = self.last.as_ref().is_some_and(|s| s.mobile);
-                    self.touch_override = Some(!self.touch_enabled(mobile));
+            (Err(e), _) | (_, Err(e)) => self.menu.last_error = Some(e.to_string()),
+        }
+    }
+    pub fn modal(&self) -> bool {
+        self.bestiary.open || self.journey.open || self.achievements.open
+    }
+    fn context(&self, pointer: Vec2) -> ScreenRenderContext<'_> {
+        ScreenRenderContext {
+            menu: &self.menu,
+            settings: &self.settings,
+            achievements: &self.achievements,
+            bestiary: &self.bestiary,
+            journey: &self.journey,
+            pointer,
+            tick: self.animation,
+        }
+    }
+    pub fn push_chat(&mut self, text: impl Into<String>, color: Color) {
+        self.chat.push(ChatLine {
+            text: text.into(),
+            color,
+            ttl_ticks: 600,
+        });
+    }
+    pub fn open_chat(&mut self) {
+        self.chat.open = true;
+        self.active_text_field = Some(TextInputTarget::Chat);
+    }
+    pub fn handle_text_input(&mut self, ch: char) {
+        if !ch.is_control() {
+            self.edit_text(Some(ch));
+        }
+    }
+    pub fn handle_backspace(&mut self) {
+        self.edit_text(None);
+    }
+    fn edit_text(&mut self, ch: Option<char>) {
+        use TextInputTarget::*;
+        let Some(field) = self.active_text_field else {
+            return;
+        };
+        let m = &mut self.menu;
+        let (text, max) = match field {
+            CharacterName => (&mut m.character_create.name, CHARACTER_NAME_MAX),
+            WorldName => (&mut m.world_create.name, WORLD_NAME_MAX),
+            WorldSeed => (&mut m.world_create.seed, WORLD_SEED_MAX),
+            MultiplayerHost => (&mut m.multiplayer.host, 255),
+            MultiplayerPassword => (&mut m.multiplayer.password, 128),
+            MultiplayerPort | MaxPlayers => {
+                let number = if field == MultiplayerPort {
+                    m.multiplayer.port
+                } else {
+                    m.multiplayer.max_players.into()
+                };
+                let value = match ch {
+                    None => number / 10,
+                    Some(c) => {
+                        let Some(v) = c
+                            .to_digit(10)
+                            .and_then(|n| u16::try_from(u32::from(number) * 10 + n).ok())
+                        else {
+                            return;
+                        };
+                        v
+                    }
+                };
+                if field == MultiplayerPort {
+                    m.multiplayer.port = value;
+                } else if let Ok(n) = u8::try_from(value) {
+                    m.multiplayer.max_players = n;
                 }
-                (Settings, _) => {
-                    self.menu.handle_back();
+                return;
+            }
+            Chat => (&mut self.chat.input, 256),
+            ChestName => (&mut self.chest.name, 20),
+            CharacterRename => (&mut m.characters[m.selection].name, CHARACTER_NAME_MAX),
+            WorldRename => (&mut m.worlds[m.selection].name, WORLD_NAME_MAX),
+            BestiarySearch => {
+                self.bestiary.scroll_row = 0;
+                (&mut self.bestiary.search_query, 64)
+            }
+            JourneySearch => {
+                self.journey.scroll_row = 0;
+                (&mut self.journey.search_query, 64)
+            }
+        };
+        if let Some(c) = ch {
+            if text.chars().count() < max {
+                text.push(c);
+            }
+        } else {
+            text.pop();
+        }
+    }
+    fn finish_edit(&mut self, driver: &mut GameDriver, submit: bool) {
+        match self.active_text_field.take() {
+            Some(TextInputTarget::Chat) => {
+                if submit && let Some(input) = self.chat.submit() {
+                    let text = input
+                        .trim()
+                        .strip_prefix("/say ")
+                        .unwrap_or(input.trim())
+                        .trim();
+                    if !text.is_empty() {
+                        if driver.live_client.is_some() {
+                            self.request = Some(PlayRequest::SendChat(text.into()));
+                        } else {
+                            self.push_chat(text, Color::WHITE);
+                        }
+                    }
                 }
-                _ => match self.menu.handle_confirm() {
-                    Some(MenuAction::SaveAndExit) => self.request = Some(PlayRequest::SaveAndQuit),
-                    Some(MenuAction::QuitApp) => self.request = Some(PlayRequest::Quit),
-                    _ => {}
-                },
+                self.chat.input.clear();
+                self.chat.open = false;
+            }
+            Some(TextInputTarget::ChestName) => {
+                if let Some(chest) = self
+                    .chest
+                    .open_chest
+                    .and_then(|i| driver.session.chests.get_mut(i))
+                {
+                    if submit {
+                        chest.name = self.chest.name.clone();
+                    } else {
+                        self.chest.name = chest.name.clone();
+                    }
+                }
+                self.chest.rename_mode = false;
+            }
+            Some(TextInputTarget::CharacterRename | TextInputTarget::WorldRename) => {
+                if let Some((target, original)) = self.rename.take() {
+                    let i = self.menu.selection;
+                    let name = match target {
+                        SaveTarget::Character(_) => &mut self.menu.characters[i].name,
+                        SaveTarget::World(_) => &mut self.menu.worlds[i].name,
+                    };
+                    let edited = std::mem::replace(name, original);
+                    if submit && let Some(action) = self.menu.rename_selected(&edited) {
+                        self.action(action);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn action(&mut self, action: MenuAction) {
+        use MenuAction::*;
+        let req = match action {
+            StartSingleplayer { .. } => {
+                let Some(world) = self
+                    .menu
+                    .selected_world
+                    .and_then(|i| self.menu.worlds.get(i))
+                else {
+                    return;
+                };
+                let world_path = PathBuf::from(&world.path_hint);
+                self.menu.screen = AppScreen::WorldSelect;
+                PlayRequest::LoadCharacterAndWorld {
+                    player_path: self.selected_player_path(),
+                    world_path,
+                }
+            }
+            CreatePlayer(c) => {
+                // MenuController adds a provisional row. Only files written by SaveManager may become playable.
+                self.menu.characters.pop();
+                self.menu.selected_character = None;
+                self.set_screen(AppScreen::CharacterCreate);
+                PlayRequest::CreateCharacter(c)
+            }
+            CreateWorld(w) => PlayRequest::CreateWorld(w),
+            Delete(SaveTarget::Character(p)) => PlayRequest::DeleteCharacter(p.into()),
+            Delete(SaveTarget::World(p)) => PlayRequest::DeleteWorld(p.into()),
+            Rename { save, name } => PlayRequest::Rename { save, name },
+            SetFavorite {
+                save: SaveTarget::Character(p) | SaveTarget::World(p),
+                ..
+            } => PlayRequest::ToggleFavorite(p.into()),
+            ConnectMultiplayer {
+                host,
+                port,
+                password,
+            } => PlayRequest::ConnectMultiplayer {
+                host,
+                port,
+                password,
             },
+            HostAndPlay { .. } => {
+                self.menu.multiplayer.status_message =
+                    "Hosting requires a separate server. Choose Join via IP to connect.".into();
+                return;
+            }
+            PrepareContent(path) => PlayRequest::CheckContent(path),
+            SaveAndExit => PlayRequest::SaveAndQuit,
+            QuitApp => PlayRequest::Quit,
+            ResumeGame | CopySeed(_) | SetCloud { .. } => return,
+        };
+        self.request = Some(req);
+    }
+    pub fn handle_menu_input(&mut self, driver: &mut GameDriver, input: MenuInput) {
+        use MenuInput::*;
+        if self.active_text_field.is_some() {
+            if matches!(input, Confirm | Back) {
+                self.finish_edit(driver, input == Confirm);
+            }
+            return;
         }
-        if self.screen() != screen {
-            self.menu.selection = 0;
+        if self.modal() && self.screen() == AppScreen::InGame {
+            if input == Back {
+                self.bestiary.open = false;
+                self.journey.close();
+                self.achievements.open = false;
+            }
+            return;
         }
-        driver.paused = self.screen() != InGame;
-        self.refresh_buttons();
+        if input == Back && self.screen() == AppScreen::InGame {
+            if matches!(driver.ui.map.mode, MapMode::Fullscreen | MapMode::Overlay) {
+                driver.ui.map.set_mode(MapMode::Minimap);
+                return;
+            }
+            if self.panel_open() || driver.ui.inventory.open {
+                self.close_panel(driver);
+                return;
+            }
+        }
+        let old = self.screen();
+        if let Some(action) = self.menu.handle_input(input) {
+            self.action(action);
+        }
+        if self.screen() != old {
+            self.achievements.open = self.screen() == AppScreen::Achievements;
+            if self.screen() == AppScreen::WorldCreate
+                && let Some(seed) = self.copied_seed.take()
+            {
+                self.menu.world_create.seed = seed;
+            }
+        }
+        driver.paused = self.screen() != AppScreen::InGame;
+    }
+    pub fn scroll(&mut self, delta: i32) -> bool {
+        if self.bestiary.open {
+            self.bestiary.scroll_by(delta);
+        } else if self.journey.open {
+            self.journey.scroll_duplication_rows(delta);
+        } else if self.screen() == AppScreen::Achievements {
+            self.achievements.scroll_by(delta);
+        } else if matches!(
+            self.screen(),
+            AppScreen::CharacterSelect | AppScreen::WorldSelect
+        ) && self.active_text_field.is_none()
+            && self.menu.pending_delete.is_none()
+        {
+            self.menu.selection = self
+                .menu
+                .selection
+                .saturating_add_signed(delta as isize)
+                .min(self.menu.option_count().saturating_sub(1));
+        } else if self.npc.active && self.npc.active_action == Some(NpcActionButton::Crafting) {
+            self.guide_scroll = self
+                .guide_scroll
+                .saturating_add_signed(delta as isize)
+                .min(self.guide_entries.len().saturating_sub(9));
+        } else {
+            return false;
+        }
+        true
+    }
+    fn confirm_at(&mut self, driver: &mut GameDriver, i: usize) {
+        self.menu.selection = i;
+        self.handle_menu_input(driver, MenuInput::Confirm);
+    }
+    fn screen_hit(&mut self, driver: &mut GameDriver, hit: ScreenHit, right: bool) {
+        use ScreenHit::*;
+        let m = &mut self.menu;
+        let c = &mut m.character_create;
+        let w = &mut m.world_create;
+        let j = &mut self.journey;
+        match hit {
+            MainMenuOption(opt) => {
+                let i = tr_ui::menus::MainMenuOption::ALL
+                    .iter()
+                    .position(|&v| v == opt)
+                    .unwrap();
+                self.confirm_at(driver, i);
+            }
+            CharacterPlay(i) | WorldPlay(i) => self.confirm_at(driver, i),
+            CharacterFavorite(i) | WorldFavorite(i) => {
+                m.selection = i;
+                if let Some(a) = m.toggle_favorite() {
+                    self.action(a);
+                }
+            }
+            CharacterCloud(_) => m.last_error = Some("Cloud storage unavailable".into()),
+            CharacterRename(i) | WorldRename(i) => {
+                m.selection = i;
+                let (field, target, name) = if matches!(hit, CharacterRename(_)) {
+                    let p = &m.characters[i];
+                    (
+                        TextInputTarget::CharacterRename,
+                        SaveTarget::Character(p.path_hint.clone()),
+                        p.name.clone(),
+                    )
+                } else {
+                    let p = &m.worlds[i];
+                    (
+                        TextInputTarget::WorldRename,
+                        SaveTarget::World(p.path_hint.clone()),
+                        p.name.clone(),
+                    )
+                };
+                self.active_text_field = Some(field);
+                self.rename = Some((target, name));
+            }
+            CharacterDelete(i) | WorldDelete(i) => {
+                m.selection = i;
+                if m.pending_delete.is_some() {
+                    self.handle_menu_input(driver, MenuInput::Confirm);
+                } else {
+                    m.request_delete();
+                }
+            }
+            CharacterNew => {
+                let i = m.characters.len();
+                self.confirm_at(driver, i);
+            }
+            WorldNew => {
+                let i = m.worlds.len();
+                self.confirm_at(driver, i);
+            }
+            WorldCopySeed(i) => {
+                self.copied_seed = Some(m.worlds[i].seed.clone());
+                m.last_error = Some("Seed copied for next world".into());
+            }
+            Back => self.handle_menu_input(driver, MenuInput::Back),
+            CharCreateDifficulty(d) => c.difficulty = d,
+            CharCreateGender => c.toggle_gender(),
+            CharCreateClothingDelta(d) => {
+                c.set_clothing_style((i32::from(c.clothing_style) + d).rem_euclid(11) as u8)
+            }
+            CharCreateHairDelta(d) => {
+                c.set_hair_style(((i32::from(c.hair_style) - 1 + d).rem_euclid(165) + 1) as u16)
+            }
+            CharCreateColorTarget(t) => {
+                m.selection = CharacterColor::ALL.iter().position(|&v| v == t).unwrap()
+            }
+            CharCreateSlider { channel, value } => {
+                let t = CharacterColor::ALL[m.selection % CharacterColor::ALL.len()];
+                let mut color = c.color_picker(t);
+                match channel {
+                    0 => color.hue = value,
+                    1 => color.saturation = value,
+                    _ => color.lightness = value,
+                }
+                c.set_color(t, color);
+            }
+            CharCreateRandomize => {
+                let mut seed = random_seed();
+                c.randomize(|| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed
+                });
+            }
+            CharCreateNameField => self.active_text_field = Some(TextInputTarget::CharacterName),
+            WorldCreateSize(size) => w.set_size(size),
+            WorldCreateDifficulty(d) => w.difficulty = d,
+            WorldCreateEvil(e) => w.set_evil(e),
+            WorldCreateSecretSeed(i) => {
+                w.select_secret_seed(i);
+            }
+            WorldCreateRandomizeSeed => w.seed = random_seed().to_string(),
+            WorldCreateNameField => self.active_text_field = Some(TextInputTarget::WorldName),
+            WorldCreateSeedField => self.active_text_field = Some(TextInputTarget::WorldSeed),
+            WorldCreateSubmit | CharCreateSubmit => self.confirm_at(driver, 0),
+            MultiplayerTab(mode) => {
+                m.multiplayer_mode = Some(mode);
+                m.selection = usize::from(mode == MultiplayerMode::HostAndPlay);
+            }
+            MultiplayerConnect => {
+                let i = usize::from(
+                    m.screen == AppScreen::MultiplayerMenu
+                        && m.multiplayer_mode == Some(MultiplayerMode::HostAndPlay),
+                );
+                self.confirm_at(driver, i);
+            }
+            MultiplayerField(k) => {
+                self.active_text_field = Some(match k {
+                    0 => TextInputTarget::MultiplayerHost,
+                    1 => TextInputTarget::MultiplayerPort,
+                    2 => TextInputTarget::MultiplayerPassword,
+                    _ => TextInputTarget::MaxPlayers,
+                })
+            }
+            SettingsTab(tab) => m.settings_tab = tab,
+            SettingsSlider { row, value } => self.change_setting(driver, row, value),
+            SettingsRow(i) => self.change_setting(driver, i, 0.),
+            SettingsSaveAndExit => {
+                self.set_screen(AppScreen::Pause);
+                self.confirm_at(driver, 1);
+            }
+            AchievementCategory(cat) => {
+                self.achievements.category_filter = cat;
+                self.achievements.scroll_offset = 0;
+            }
+            AchievementRow(i) => {
+                self.achievements.selected_id =
+                    self.achievements.filtered_defs().get(i).map(|a| a.id)
+            }
+            BestiarySearch => self.active_text_field = Some(TextInputTarget::BestiarySearch),
+            BestiaryFilter(f) => self.bestiary.toggle_filter(f),
+            BestiarySort(s) => self.bestiary.set_sort(s),
+            BestiaryCard(i) => self.bestiary.select_visible_slot(i),
+            BestiaryClose => self.bestiary.open = false,
+            JourneyTab(tab) => j.set_tab(tab),
+            JourneyResearchSacrifice => j.request_sacrifice(),
+            JourneySearch => self.active_text_field = Some(TextInputTarget::JourneySearch),
+            JourneyCategory(cat) => j.set_dup_category(cat),
+            JourneyDuplicateItem(id) => j.click_duplicate_item(id, !right),
+            JourneyTimeFreeze => j.toggle_time_frozen(),
+            JourneyTimePreset(p) => j.set_time_preset(p),
+            JourneyTimeRate(r) => j.set_time_rate(r),
+            JourneyToggle(k) => match k {
+                0 => j.toggle_godmode(),
+                1 => j.toggle_placement_range_boost(),
+                2 => j.toggle_infection_spread_disabled(),
+                3 => j.toggle_wind_frozen(),
+                _ => j.toggle_rain_frozen(),
+            },
+            JourneySlider { kind, value } => match kind {
+                0 => j.set_wind_speed(2. * value - 1.),
+                1 => j.set_rain_intensity(value),
+                2 => j.set_spawn_rate(value * 10.),
+                _ => j.set_difficulty_slider(0.5 + 2.5 * value),
+            },
+            JourneyClose => j.close(),
+            WorkshopTab(t) => m.workshop.tab = t,
+            WorkshopTogglePack(i) => {
+                m.workshop.toggle(i);
+            }
+            ContentOnboardingContinue => self.handle_menu_input(driver, MenuInput::Confirm),
+        }
+        self.apply_journey(driver);
+    }
+    fn change_setting(&mut self, driver: &mut GameDriver, row: usize, v: f32) {
+        use tr_ui::settings::{SettingsTab::*, *};
+        let s = &mut self.settings;
+        match (self.menu.settings_tab, row) {
+            (General, 0) => s.autosave ^= true,
+            (General, 1) => s.autopause ^= true,
+            (General, 2) => {
+                s.map_enabled ^= true;
+                if !s.map_enabled {
+                    driver.ui.map.set_mode(MapMode::Hidden);
+                }
+            }
+            (General, 3) => s.placement_preview ^= true,
+            (General, 4) => s.smart_cursor_toggle ^= true,
+            (General, 5) => s.set_language(if s.language == "en-US" {
+                "es-ES"
+            } else {
+                "en-US"
+            }),
+            (Interface, 0) => s.set_ui_scale(MIN_UI_SCALE + v * (MAX_UI_SCALE - MIN_UI_SCALE)),
+            (Interface, 1) => s.set_parallax_percent((v * 100.).round() as u8),
+            (Interface, 2) => {
+                s.cycle_resource_bar_style();
+            }
+            (Interface, 3) => s.set_touch_opacity(v),
+            (Video, 0) => s.graphics.fullscreen ^= true,
+            (Video, 1) => {
+                (s.graphics.width, s.graphics.height) = match s.graphics.width {
+                    1280 => (1600, 900),
+                    1600 => (1920, 1080),
+                    _ => (1280, 720),
+                };
+            }
+            (Video, 2) => s.graphics.vsync ^= true,
+            (Video, 3) => s.frame_skip ^= true,
+            (Video, 4) => s.backgrounds_enabled ^= true,
+            (Video, 5) => {
+                s.cycle_lighting_mode();
+            }
+            (Video, 6) => {
+                s.graphics.frame_rate_limit = MIN_FRAME_RATE_LIMIT
+                    + (v * (MAX_FRAME_RATE_LIMIT - MIN_FRAME_RATE_LIMIT) as f32).round() as u32
+            }
+            (Video, 7) => {
+                s.graphics.render_scale =
+                    MIN_RENDER_SCALE + v * (MAX_RENDER_SCALE - MIN_RENDER_SCALE)
+            }
+            (Volume, _) => {
+                let a = &mut s.audio;
+                match row {
+                    0 => a.set_master_volume(v),
+                    1 => a.set_music_volume(v),
+                    2 => a.set_sound_volume(v),
+                    3 => a.set_ambient_volume(v),
+                    _ => a.muted ^= true,
+                }
+                self.request = Some(PlayRequest::ApplyAudioVolumes {
+                    master: if a.muted { 0. } else { a.master_volume },
+                    music: a.music_volume,
+                    sfx: a.sound_volume,
+                });
+            }
+            (Cursor, _) => {
+                let c = if row < 3 {
+                    &mut s.cursor_color
+                } else {
+                    &mut s.cursor_border_color
+                };
+                let value = (v * 255.).round() as u8;
+                match row % 3 {
+                    0 => c.r = value,
+                    1 => c.g = value,
+                    _ => c.b = value,
+                }
+            }
+            (Controls, 0) => {
+                s.set_input_mode(match s.input_mode {
+                    InputMode::Auto => InputMode::Touch,
+                    InputMode::Touch => InputMode::KeyboardMouse,
+                    InputMode::KeyboardMouse => InputMode::Auto,
+                });
+                self.touch_override = match s.input_mode {
+                    InputMode::Touch => Some(true),
+                    InputMode::KeyboardMouse => Some(false),
+                    InputMode::Auto => None,
+                };
+            }
+            (Controls, 1) => {
+                s.controls.mouse_sensitivity =
+                    MIN_MOUSE_SENSITIVITY + v * (MAX_MOUSE_SENSITIVITY - MIN_MOUSE_SENSITIVITY)
+            }
+            (Controls, 2) => s.controls.deadzone = v * MAX_CONTROL_DEADZONE,
+            (Controls, 3) => s.controls.auto_fire ^= true,
+            (Controls, 4) => s.controls.aim_assist ^= true,
+            (Controls, 5) => s.controls.haptic_feedback ^= true,
+            _ => {}
+        }
+        driver.ui.settings = s.clone();
+    }
+}
+
+fn random_seed() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u32
+}
+
+fn npc_name(id: u16) -> &'static str {
+    match id {
+        17 => "Merchant",
+        18 => "Nurse",
+        19 => "Arms Dealer",
+        20 => "Dryad",
+        22 => "Guide",
+        38 => "Demolitionist",
+        107 => "Goblin Tinkerer",
+        108 => "Wizard",
+        124 => "Mechanic",
+        160 => "Truffle",
+        178 => "Steampunker",
+        209 => "Cyborg",
+        228 => "Witch Doctor",
+        _ => "Town NPC",
+    }
+}
+fn recipe_view(s: &GameSession, recipe_index: usize, can_craft: bool) -> CraftingEntryView {
+    let recipe = &s.recipes.recipes()[recipe_index];
+    CraftingEntryView {
+        recipe_index,
+        output_item: recipe.output_item.get(),
+        output_stack: recipe.output_count,
+        ingredients: recipe
+            .ingredients
+            .iter()
+            .map(|i| (i.item_id.get(), i.count))
+            .collect(),
+        can_craft,
     }
 }
 
@@ -655,22 +1380,7 @@ impl PlayUi {
                 && (0. ..npc.height).contains(&delta.y)
         }) {
             let id = npc.npc_id;
-            let name = match id.get() {
-                17 => "Merchant",
-                18 => "Nurse",
-                19 => "Arms Dealer",
-                20 => "Dryad",
-                22 => "Guide",
-                38 => "Demolitionist",
-                107 => "Goblin Tinkerer",
-                108 => "Wizard",
-                124 => "Mechanic",
-                160 => "Truffle",
-                178 => "Steampunker",
-                209 => "Cyborg",
-                228 => "Witch Doctor",
-                _ => "Town NPC",
-            };
+            let name = npc_name(id.get());
             self.npc_slot = Some(npc.slot);
             self.biome = town_biome(session);
             self.neighbors = session
@@ -732,6 +1442,9 @@ impl PlayUi {
         driver.ui.inventory.open = !self.stow_cursor(driver);
         self.chest.close();
         self.npc.close();
+        self.guide_sample = None;
+        self.guide_entries.clear();
+        self.guide_scroll = 0;
         self.npc_slot = None;
         self.reforge = None;
     }
@@ -814,147 +1527,32 @@ enum PanelAction {
     Reforge,
     Shop,
     Craft,
-    Close,
-}
-
-impl PanelAction {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Loot => "Loot All",
-            Self::Deposit => "Deposit All",
-            Self::Stack => "Quick Stack",
-            Self::Heal => "Heal",
-            Self::Reforge => "Reforge",
-            Self::Shop => "Shop",
-            Self::Craft => "Crafting",
-            Self::Close => "Close",
-        }
-    }
 }
 
 impl PlayUi {
-    fn actions(&self) -> &'static [PanelAction] {
-        use PanelAction::*;
-        if self.chest.open_chest.is_some() {
-            return &[Loot, Deposit, Stack, Close];
-        }
-        if !self.npc.active {
-            return &[];
-        }
-        match self.npc.npc_id.get() {
-            18 => &[Heal, Close],
-            22 => &[Craft, Close],
-            107 if !self.npc.shop_open => &[Reforge, Shop, Close],
-            107 => &[Reforge, Close],
-            _ => &[Close],
-        }
-    }
-
-    // The renderer supplies a modal menu. Render it in the unused space beside
-    // the storage rows, using the same local coordinates for hit testing.
-    fn action_rect(&self, driver: &GameDriver) -> Rect {
-        let Rect {
-            width: w,
-            height: h,
-            ..
-        } = driver.viewport;
-        let pitch = (h / 11).min(w / 17).min(56);
-        let height = (self.actions().len() as u32 + 3) * 44;
-        let space = w.saturating_sub(13 * pitch);
-        if space < 180 && h > 11 * pitch + 120 {
-            let width = w.min(288);
-            return Rect::new(
-                ((w - width) / 2) as i32,
-                (11 * pitch) as i32,
-                width,
-                height.min(h - 11 * pitch),
-            );
-        }
-        let width = space.min(288);
-        let height = height.min(h * 2 / 3);
-        Rect::new(
-            (w - 2 * pitch - width) as i32,
-            ((h - height) * 2 / 3) as i32,
-            width,
-            height,
-        )
-    }
-
-    fn action_scene<'a>(&self, buttons: &'a [MenuButtonView<'a>]) -> FullUiScene<'a> {
-        let (title, subtitle) = if self.chest.open_chest.is_some() {
-            ("Storage", "Right-click to split")
-        } else if self.npc.npc_id.get() == 22 {
-            ("Guide", "Select a material")
-        } else if !self.npc.shop_open {
-            ("Reforge", "Select gear, then reforge")
-        } else {
-            ("Shop", "Right-click to sell")
-        };
-        FullUiScene {
-            menu: Some(MenuOverlayView {
-                title,
-                subtitle,
-                buttons,
-            }),
-            ..Default::default()
-        }
-    }
-
-    fn action_buttons(&self) -> Vec<MenuButtonView<'static>> {
-        self.actions()
-            .iter()
-            .map(|a| MenuButtonView {
-                label: a.label(),
-                selected: false,
-            })
-            .collect()
-    }
-
-    fn action_hit(&self, driver: &GameDriver, pos: Vec2) -> Option<usize> {
-        if !self.panel_open() {
-            return None;
-        }
-        let rect = self.action_rect(driver);
-        let local = pos - Vec2::new(rect.x as f32, rect.y as f32);
-        hit_test_menu_button(
-            rect.width,
-            rect.height,
-            &self.action_scene(&self.action_buttons()),
-            local,
-        )
-    }
-
-    /// Draw the same overlay for the GPU shell and headless previews.
     pub fn render(
         &self,
         image: &mut RgbaImage,
         cache: &mut TextureCache,
         driver: &GameDriver,
     ) -> std::io::Result<()> {
-        let scene = self.scene(driver);
-        render_full_ui(image, cache, &scene)?;
-        if let Some(inventory) = scene
-            .inventory
-            .filter(|_| self.panel_open() && scene.minimap.is_none_or(|m| !m.fullscreen))
-        {
-            let rect = self.action_rect(driver);
-            let mut panel = RgbaImage::new(rect.width, rect.height);
-            let mut buttons = self.action_buttons();
-            if let Some(i) = self.action_hit(driver, inventory.cursor_screen) {
-                buttons[i].selected = true;
-            }
-            render_full_ui(&mut panel, cache, &self.action_scene(&buttons))?;
-            image.blit_sprite_tinted(&panel, panel.bounds(), rect, Sprite::default());
+        if self.screen() == AppScreen::InGame {
+            render_full_ui(image, cache, &self.scene(driver))?;
+        }
+        if self.screen() != AppScreen::InGame || self.modal() {
+            render_screen(
+                image,
+                cache,
+                &self.context(self.last.as_ref().map_or(Vec2::ZERO, |s| s.pointer)),
+            );
         }
         Ok(())
     }
 
-    fn panel_action(&mut self, driver: &mut GameDriver, index: usize) {
+    fn panel_action(&mut self, driver: &mut GameDriver, action: PanelAction) {
         use PanelAction::*;
-        let action = self.actions()[index];
         let session = &mut driver.session;
         match action {
-            Close => self.close_panel(driver),
             Loot | Deposit | Stack => self.transfer(session, action),
             Heal => {
                 self.npc.press_button(NpcActionButton::Heal);
@@ -973,8 +1571,8 @@ impl PlayUi {
                 self.npc.press_button(NpcActionButton::Shop);
             }
             Craft => {
-                self.close_panel(driver);
-                driver.ui.inventory.open = true;
+                self.npc.press_button(NpcActionButton::Crafting);
+                self.offers.clear();
             }
             Shop => {
                 self.npc.press_button(NpcActionButton::Shop);
@@ -1049,6 +1647,12 @@ impl PlayUi {
         };
         if self.npc.active_action == Some(NpcActionButton::Crafting) {
             let recipes = session.guide_recipes_for_material(item.item_id);
+            self.guide_sample = Some(item);
+            self.guide_scroll = 0;
+            self.guide_entries = recipes
+                .iter()
+                .map(|&recipe_index| recipe_view(session, recipe_index, false))
+                .collect();
             self.npc.set_dialogue(if let Some(&i) = recipes.first() {
                 let recipe = &session.recipes.recipes()[i];
                 format!(
@@ -1086,6 +1690,7 @@ impl PlayUi {
                 let mult = calculate_happiness(self.npc.npc_id, self.biome, &self.neighbors)
                     .price_multiplier;
                 let cost = reforge_cost_copper(value, item.prefix, mult);
+                self.reforge_cost = cost.into();
                 self.reforge = Some((index, item, category));
                 self.npc
                     .set_dialogue(format!("Reforge slot {} for {cost} copper?", index + 1));
@@ -1101,6 +1706,707 @@ impl PlayUi {
             driver.sync_hud();
         } else {
             return false;
+        }
+        true
+    }
+}
+
+fn item_label(id: ItemId) -> String {
+    format!("Item #{}", id.get())
+}
+
+// The simulation owns the sacrifice itself. Estimate the first progress bar from
+// its public categories, then prefer the recorded requirement on later visits.
+fn category(s: &GameSession, item: ItemStack) -> ResearchCategory {
+    use ResearchCategory::*;
+    let id = item.item_id;
+    if s.loot_db.boss_by_bag(id).is_some() {
+        return BossBag;
+    }
+    if item.is_coin() {
+        return Coin;
+    }
+    if item.is_ammo() {
+        return Ammo;
+    }
+    match id.get() {
+        19..=22 | 57 | 117 | 175 | 381..=382 | 391 | 704..=707 => return Bar,
+        28 | 110 | 188..=190 | 499 | 500 => return Potion,
+        _ => {}
+    }
+    if let Some(d) = s.catalog().and_then(|c| c.item(id)) {
+        if d.accessory {
+            return Accessory;
+        }
+        if d.defense > 0 {
+            return Armor;
+        }
+        if d.ammo > 0 {
+            return Ammo;
+        }
+        if d.pick > 0 || d.axe > 0 || d.hammer > 0 {
+            return Tool;
+        }
+        if d.damage > 0 && !d.consumable {
+            return Weapon;
+        }
+        if d.heal_life > 0 || d.heal_mana > 0 {
+            return Potion;
+        }
+        if d.buff_type.is_some() && d.consumable {
+            return BuffPotion;
+        }
+        if d.create_wall.is_some() {
+            return Wall;
+        }
+        if d.create_tile.is_some() {
+            return Block;
+        }
+    }
+    if item.max_stack == 1 { Weapon } else { Other }
+}
+fn sort_slots(slots: &mut [Option<ItemStack>]) {
+    let mut items: Vec<_> = slots
+        .iter_mut()
+        .filter(|s| !s.is_some_and(|i| i.favorited))
+        .filter_map(Option::take)
+        .collect();
+    items.sort_by_key(|i| (i.item_id.get(), std::cmp::Reverse(i.stack)));
+    for (dest, item) in slots.iter_mut().filter(|s| s.is_none()).zip(items) {
+        *dest = Some(item);
+    }
+}
+impl PlayUi {
+    fn sync_journey(&mut self, s: &GameSession) {
+        let j = &mut self.journey;
+        j.set_enabled_in_world(s.difficulty == DifficultyMode::Journey);
+        if !j.enabled_in_world {
+            return;
+        }
+        let research = &s.progression.journey.research;
+        let powers = s.progression.journey.powers;
+        j.time_frozen = powers.time_frozen;
+        j.time_rate = TimeRate::ALL
+            .into_iter()
+            .find(|r| r.multiplier() == powers.time_speed_mult)
+            .unwrap_or_default();
+        j.godmode = powers.godmode;
+        j.infection_spread_disabled = powers.infection_spread_disabled;
+        j.spawn_rate = powers.spawn_rate_mult;
+        j.placement_range_boost = powers.increased_placement_range;
+        j.difficulty_slider = powers.difficulty_slider;
+        if !j.wind_frozen {
+            j.wind_speed = s.events.weather.wind_speed_current;
+        }
+        if !j.rain_frozen {
+            j.rain_intensity = s.events.weather.max_rain;
+        }
+        if let Some(&stack) = s.player.inventory.selected_item() {
+            let id = stack.item_id;
+            j.set_research_slot(ResearchSlotState {
+                item_id: Some(id.get()),
+                item_name: item_label(id),
+                stack_in_slot: stack.stack,
+                sacrificed_so_far: research.sacrificed(id),
+                required_total: research
+                    .entry(id)
+                    .map_or_else(|| category(s, stack).requirement(), |e| e.required),
+            });
+        } else {
+            j.clear_research_slot();
+        }
+        if research.unlocked_count() != j.unlocked_items.len() {
+            j.unlocked_items.clear();
+            for raw in 1..tr_core::ITEM_COUNT as u16 {
+                let Ok(id) = ItemId::new(raw) else { continue };
+                if !research.can_duplicate(id) {
+                    continue;
+                }
+                let max = s
+                    .catalog()
+                    .and_then(|c| c.item(id))
+                    .map_or(1, |d| d.max_stack.max(1));
+                use ResearchCategory::*;
+                let cat = match category(s, ItemStack::new(id, 1, max)) {
+                    Weapon | Tool => DuplicationCategory::Weapons,
+                    Armor => DuplicationCategory::Armor,
+                    Accessory => DuplicationCategory::Accessories,
+                    Potion | BuffPotion | Ammo => DuplicationCategory::Consumables,
+                    Block | Wall => DuplicationCategory::Blocks,
+                    Bar | Ore => DuplicationCategory::Materials,
+                    _ => DuplicationCategory::Misc,
+                };
+                j.unlocked_items
+                    .push(DuplicationEntry::new(raw, item_label(id), max, cat));
+            }
+        }
+    }
+    fn apply_journey(&mut self, driver: &mut GameDriver) {
+        use JourneyUiCommand::*;
+        let s = &mut driver.session;
+        let commands = self.journey.take_commands();
+        if s.difficulty != DifficultyMode::Journey {
+            return;
+        }
+        let changed = !commands.is_empty();
+        let mut weather = false;
+        for command in commands {
+            let p = &mut s.progression.journey.powers;
+            match command {
+                SacrificeSlot => {
+                    if s.player.inventory.selected_item().map(|i| i.item_id.get())
+                        != self.journey.research_slot.item_id
+                    {
+                        continue;
+                    }
+                    if let Err(e) = s.journey_research_item(s.player.inventory.selected_hotbar) {
+                        self.push_chat(e, Color::WHITE);
+                    }
+                }
+                DuplicateItem { item_id, stack } => {
+                    if let Err(e) = s.journey_duplicate_item(item_id, stack) {
+                        self.push_chat(e, Color::WHITE);
+                    }
+                }
+                SetTimePreset(t) => {
+                    let _ = s.journey_set_time(t.is_day(), t.ticks().into());
+                }
+                SetTimeRate(rate) => p.set_time_speed_mult(rate.multiplier()),
+                SetTimeFrozen(b) => p.time_frozen = b,
+                SetSpawnRate(x) => p.set_spawn_rate_mult(x),
+                SetDifficultySlider(x) => p.set_difficulty_slider(x),
+                SetGodmode(b) => p.godmode = b,
+                SetPlacementRangeBoost(b) => p.increased_placement_range = b,
+                SetInfectionSpreadDisabled(b) => p.infection_spread_disabled = b,
+                SetWindSpeed(_) | SetRainIntensity(_) => weather = true,
+                SetWindFrozen(_) | SetRainFrozen(_) => {}
+            }
+        }
+        let j = &self.journey;
+        if weather || j.rain_frozen || j.wind_frozen {
+            let current = s.events.weather;
+            let wind = if weather || j.wind_frozen {
+                j.wind_speed
+            } else {
+                current.wind_speed_current
+            };
+            let (ticks, intensity) = if weather || j.rain_frozen {
+                (
+                    if j.rain_intensity > 0. {
+                        current.rain_time.max(3600)
+                    } else {
+                        0
+                    },
+                    j.rain_intensity,
+                )
+            } else {
+                (current.rain_time, current.max_rain)
+            };
+            let _ = s.journey_set_weather(ticks, intensity, wind);
+        }
+        if changed {
+            self.sync_journey(s);
+            driver.sync_hud();
+        }
+    }
+    fn sync_overlay(&mut self, driver: &GameDriver) {
+        let s = &driver.session;
+        let inv = &s.player.inventory;
+        self.chat.advance(
+            s.tick
+                .saturating_sub(self.previous_tick)
+                .min(u32::MAX.into()) as u32,
+        );
+        self.previous_tick = s.tick;
+        if s.is_player_dead() {
+            let msg = s.last_death_message().unwrap_or("You died");
+            if !self.death.active {
+                self.push_chat(msg, Color::rgb(255, 128, 128));
+            }
+            self.death.show(
+                msg,
+                s.dropped_coins_copper(),
+                s.respawn_ticks_remaining().div_ceil(60).min(255) as u8,
+            );
+        } else {
+            self.death.dismiss();
+        }
+        let bosses = s.active_boss_bars();
+        for b in &bosses {
+            if !self.bosses.iter().any(|old| old.name == b.name) {
+                self.push_chat(format!("{} has awoken!", b.name), Color::rgb(204, 128, 255));
+            }
+        }
+        self.bosses = bosses;
+        for card in &mut self.bestiary.entries {
+            if let Ok(id) = NpcId::new(card.npc_id) {
+                card.kills = s.progression.bestiary.kills(id);
+            }
+        }
+        self.sync_journey(s);
+        self.item_name = inv
+            .selected_item()
+            .map(|i| item_label(i.item_id))
+            .unwrap_or_default();
+        self.buffs.clear();
+        self.buffs.extend(
+            s.player
+                .buffs
+                .iter()
+                .map(|b| (b.id.get(), b.remaining_ticks)),
+        );
+        let r = s.info_readout();
+        self.info.clear();
+        for (icon_id, label, value) in [
+            (0, "Time", r.time_text),
+            (1, r.layer_name, format!("{} ft", r.depth_feet)),
+            (2, "Compass", format!("{} ft", r.compass_feet)),
+            (3, "Enemies", r.nearby_enemies.to_string()),
+            (4, "DPS", r.dps.to_string()),
+            (5, "Speed", format!("{} mph", r.speed_mph)),
+            (
+                6,
+                if r.raining { "Rain" } else { "Wind" },
+                format!("{} mph", r.wind_mph),
+            ),
+            (7, "Moon", r.moon_phase.to_string()),
+            (8, "Fishing", r.fishing_power.to_string()),
+        ] {
+            self.info.push(InfoAccessoryRow {
+                icon_id,
+                label: label.into(),
+                value,
+            });
+        }
+        if let Some(id) = r.rarest_creature {
+            self.info.push(InfoAccessoryRow {
+                icon_id: 9,
+                label: "Rare NPC".into(),
+                value: id.to_string(),
+            });
+        }
+        self.equipment.defense = s.equip_stats.defense;
+        self.vanity.clear();
+        self.vanity.extend(inv.vanity_armor);
+        self.vanity.extend(inv.vanity_accessories);
+        self.housing.clear();
+        self.pins.clear();
+        let center = world_to_tile(player_center(s));
+        let mut pin = |kind, label, tile: IVec2| {
+            let position = map_position(center, tile);
+            if (0.0..=1.0).contains(&position.x) && (0.0..=1.0).contains(&position.y) {
+                self.pins.push(MapPinView {
+                    kind,
+                    label,
+                    position,
+                });
+            }
+        };
+        pin(MapPinKind::Spawn, "Spawn", s.player.spawn);
+        if let Some(tile) = s.furniture.bed.spawn_point {
+            pin(MapPinKind::Bed, "Bed", tile);
+        }
+        for (slot, id, home) in s.list_town_npc_homes() {
+            self.housing.push((id, npc_name(id), home.is_some()));
+            if let Some(npc) = s.npcs.get(slot) {
+                pin(
+                    MapPinKind::Npc(id),
+                    npc_name(id),
+                    world_to_tile(npc.center()),
+                );
+            }
+        }
+        for p in s.furniture.pylons.records() {
+            let sprite = [4875, 4877, 4880, 4879, 4874, 4876, 4878, 4923, 4951][p.kind as usize];
+            pin(MapPinKind::Pylon(sprite), "Pylon", p.tile);
+        }
+        if self
+            .reforge
+            .is_some_and(|(i, item, _)| inv.slots[i] != Some(item))
+        {
+            self.reforge = None;
+        }
+        if self.reforge.is_none() {
+            self.reforge_cost = 0;
+        }
+    }
+    fn map_click(&mut self, driver: &mut GameDriver, pos: Vec2) {
+        let s = &mut driver.session;
+        if driver.ui.map.mode == MapMode::Fullscreen {
+            let center = world_to_tile(player_center(s));
+            let (w, h) = (driver.viewport.width, driver.viewport.height);
+            let pad = (w.min(h) / 16).min(40) * 2;
+            let scale = ((w - pad) as f32 / 640.).min((h - pad) as f32 / 360.);
+            let size = Vec2::new((scale * 640.).round(), (scale * 360.).round());
+            let origin = (Vec2::new(w as f32, h as f32) - size) * 0.5;
+            let pylons = s.furniture.pylons.records();
+            let target = pylons.iter().find(|p| {
+                let norm = map_position(center, p.tile);
+                let delta =
+                    pos - origin - Vec2::new(norm.x * (size.x - 1.), norm.y * (size.y - 1.));
+                (0.0..=1.0).contains(&norm.x)
+                    && (0.0..=1.0).contains(&norm.y)
+                    && delta.x.abs() <= 12.
+                    && delta.y.abs() <= 12.
+            });
+            if let Some(to) = target
+                && let Some(from) = pylons.iter().min_by_key(|p| {
+                    p.tile.x.abs_diff(center.x).pow(2) + p.tile.y.abs_diff(center.y).pow(2)
+                })
+                && let Err(e) = s.teleport_between_pylons(from.tile, to.tile)
+            {
+                self.push_chat(e, Color::WHITE);
+            }
+        }
+        driver.ui.map.set_mode(MapMode::Minimap);
+    }
+}
+fn map_position(center: IVec2, tile: IVec2) -> Vec2 {
+    Vec2::new(
+        0.5 + (tile.x - center.x) as f32 / 320.,
+        0.5 + (tile.y - center.y) as f32 / 180.,
+    )
+}
+
+// Supplemental cells have no exported hit tests. Derive their pitch from
+// the renderer's tabs so resizing, recipe rows and boss bars stay aligned.
+fn gear_pitch(w: u32, h: u32, scene: &FullUiScene<'_>) -> i32 {
+    let y = (h / 5).min(124) as f32;
+    (1..=56.min(w))
+        .rev()
+        .find(|&n| {
+            hit_test_equipment_tab(w, h, scene, Vec2::new((w - n) as f32, y))
+                == Some(EquipmentTab::Camera)
+        })
+        .unwrap_or(1) as i32
+}
+fn hotbar_hit(driver: &GameDriver, pos: Vec2) -> Option<usize> {
+    let scale = (driver.viewport.width as f32 / 800.).min(1.);
+    let mut x = 20. * scale;
+    (0..HOTBAR_SLOTS).find(|&i| {
+        let size = if i == driver.session.player.inventory.selected_hotbar {
+            scale
+        } else {
+            scale * 0.75
+        };
+        let hit = (x..x + 52. * size).contains(&pos.x) && (pos.y - 46. * scale).abs() < 26. * size;
+        x += 56. * size;
+        hit
+    })
+}
+impl PlayUi {
+    fn tooltip_at(&self, driver: &GameDriver, pos: Vec2) -> Option<TooltipCard> {
+        let v = self.scene(driver);
+        if v.minimap.is_some_and(|m| m.fullscreen) {
+            return None;
+        }
+        let (w, h) = (driver.viewport.width, driver.viewport.height);
+        let s = &driver.session;
+        let inv = &s.player.inventory;
+        let mut price = None;
+        let stack = if v.inventory.is_none() {
+            inv.slots[hotbar_hit(driver, pos)?]?
+        } else if let Some(i) = hit_test_inventory_slot(w, h, &v, pos) {
+            inv.slots
+                .iter()
+                .chain(&inv.armor)
+                .chain(&inv.accessories)
+                .nth(i)
+                .copied()
+                .flatten()?
+        } else if let Some(i) = hit_test_chest_slot(w, h, &v, pos) {
+            v.chest?.items.get(i).copied().flatten()?
+        } else if let Some(i) = hit_test_shop_slot(w, h, &v, pos) {
+            let item = self.offers[i];
+            price = Some(item.price_copper);
+            ItemStack::new(ItemId::new(item.item_id).ok()?, 1, 1)
+        } else if let Some(i) = hit_test_crafting_slot(w, h, &v, pos) {
+            let e = &self.entries[i];
+            ItemStack::new(
+                ItemId::new(e.output_item).ok()?,
+                e.output_stack,
+                e.output_stack,
+            )
+        } else if hit_test_quick_button(w, h, &v, pos) == Some(QuickButton::Trash) {
+            inv.trash_slot?
+        } else {
+            let top = (h / 5).min(124) as i32;
+            let p = gear_pitch(w, h, &v);
+            let row = (pos.y as i32 - top) / p - 2;
+            let col = (w as i32 - 1 - pos.x as i32) / p;
+            if (0..10).contains(&row) && (0..=2).contains(&col) {
+                let i = row as usize;
+                match (self.equipment.tab, col) {
+                    (EquipmentTab::Armor, 2) => inv.dye[i]?,
+                    (EquipmentTab::Armor, 1) => self.vanity.get(i).copied().flatten()?,
+                    (EquipmentTab::Equipment, 0) => self.gear.get(i).copied().flatten()?,
+                    (EquipmentTab::Equipment, 1) => self.gear_dyes.get(i).copied().flatten()?,
+                    _ => return None,
+                }
+            } else if v.reforge.is_some()
+                && hit_test_reforge_button(w, h, &v, pos + Vec2::new(p as f32, 0.))
+            {
+                v.reforge?.item?
+            } else if v.guide_craft.is_some()
+                && (top + 12 * p..top + 13 * p).contains(&(pos.y as i32))
+                && pos.x >= (p / 2) as f32
+            {
+                let col = (pos.x as usize - p as usize / 2) / p as usize;
+                if col == 0 {
+                    self.guide_sample?
+                } else if col < 10 {
+                    let e = self.guide_entries.get(self.guide_scroll + col - 1)?;
+                    ItemStack::new(
+                        ItemId::new(e.output_item).ok()?,
+                        e.output_stack,
+                        e.output_stack,
+                    )
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        };
+        let id = stack.item_id;
+        let mut info = TooltipItemInfo {
+            item_id: id.get(),
+            name: item_label(id),
+            stack: stack.stack,
+            favorited: stack.favorited,
+            prefix_name: stack
+                .prefix
+                .and_then(prefix_stats)
+                .map(|p| p.name.to_owned()),
+            is_shop_item: price.is_some(),
+            journey_researched: s
+                .progression
+                .journey
+                .research
+                .entry(id)
+                .map(|e| (e.sacrificed, e.required)),
+            ..Default::default()
+        };
+        if let Some(d) = s.catalog().and_then(|c| c.item(id)) {
+            info.damage = d.damage;
+            info.rarity = d.rare;
+            info.crit_chance = d.crit.into();
+            info.damage_class = if d.mana > 0 {
+                DamageClass::Magic
+            } else if d.use_ammo > 0 {
+                DamageClass::Ranged
+            } else {
+                DamageClass::Melee
+            };
+            info.use_time = d.use_time;
+            info.knockback = d.knockback;
+            info.pick_power = d.pick;
+            info.axe_power = d.axe;
+            info.hammer_power = d.hammer;
+            info.defense = d.defense;
+            info.heal_life = d.heal_life;
+            info.heal_mana = d.heal_mana;
+            info.mana_cost = d.mana.into();
+            info.buff_duration_secs = d.buff_time / 60;
+            info.equipable = d.accessory || d.defense > 0;
+            info.consumable = d.consumable;
+            info.ammo = d.ammo > 0;
+            info.value_copper = d.value.max(0) as u64;
+        }
+        if let Some(price) = price {
+            info.value_copper = price;
+        }
+        Some(build_item_tooltip(&info, s.tick))
+    }
+
+    fn switch_loadout(&mut self, driver: &mut GameDriver, index: usize) {
+        let old = self.equipment.loadout_index;
+        if !self.equipment.select_loadout(index) || old == index {
+            return;
+        }
+        let bag = &mut driver.session.player.inventory;
+        for i in [old, index] {
+            let other = &mut self.loadouts[i];
+            std::mem::swap(&mut bag.armor, &mut other.armor);
+            std::mem::swap(&mut bag.accessories, &mut other.accessories);
+            std::mem::swap(&mut bag.vanity_armor, &mut other.vanity_armor);
+            std::mem::swap(&mut bag.vanity_accessories, &mut other.vanity_accessories);
+            std::mem::swap(&mut bag.dye, &mut other.dye);
+        }
+        driver.session.recompute_equipment();
+    }
+    fn quick(&mut self, driver: &mut GameDriver, button: QuickButton) {
+        let s = &mut driver.session;
+        let center = player_center(s);
+        let inv = &mut s.player.inventory;
+        match button {
+            QuickButton::Bestiary => self.bestiary.open = true,
+            QuickButton::Journey => {
+                self.sync_journey(s);
+                self.journey.open();
+            }
+            QuickButton::Sort => sort_slots(&mut inv.slots[HOTBAR_SLOTS..MAIN_SLOTS]),
+            QuickButton::Trash => {
+                if self.cursor.is_none_or(|i| !i.favorited) {
+                    if self.cursor.is_some() {
+                        inv.trash_slot = self.cursor.take();
+                    } else {
+                        self.cursor = inv.trash_slot.take();
+                    }
+                }
+            }
+            QuickButton::QuickStack => {
+                for chest in &mut s.chests {
+                    if (chest_center(chest.position) - center).length_squared()
+                        <= (40. * 16_f32).powi(2)
+                    {
+                        inv.quick_stack_into(&mut chest.items);
+                    }
+                }
+            }
+        }
+        driver.sync_hud();
+    }
+    fn panel_click(&mut self, driver: &mut GameDriver, pos: Vec2, right: bool) -> bool {
+        if !driver.ui.inventory.open {
+            if let Some(i) = hotbar_hit(driver, pos) {
+                driver.session.player.inventory.select_hotbar(i);
+                driver.sync_hud();
+                return true;
+            }
+            return false;
+        }
+        let (w, h) = (driver.viewport.width, driver.viewport.height);
+        let v = self.scene(driver);
+        if let Some(button) = hit_test_quick_button(w, h, &v, pos) {
+            self.quick(driver, button);
+        } else if let Some(t) = hit_test_equipment_tab(w, h, &v, pos) {
+            self.equipment.select_tab(t);
+        } else if let Some(i) = hit_test_loadout_tab(w, h, &v, pos) {
+            self.switch_loadout(driver, i);
+        } else if hit_test_reforge_button(w, h, &v, pos) {
+            self.panel_action(driver, PanelAction::Reforge);
+        } else if let Some(action) = hit_test_chest_action(w, h, &v, pos) {
+            use ChestAction::*;
+            let s = &mut driver.session;
+            let chest = &mut s.chests[self.chest.open_chest.unwrap()];
+            match action {
+                LootAll => self.transfer(s, PanelAction::Loot),
+                DepositAll => self.transfer(s, PanelAction::Deposit),
+                QuickStack => self.transfer(s, PanelAction::Stack),
+                Sort => sort_slots(&mut chest.items),
+                Rename => {
+                    self.chest.begin_rename();
+                    self.active_text_field = Some(TextInputTarget::ChestName);
+                }
+                Close => self.close_panel(driver),
+                Restock => {
+                    for source in &mut chest.items {
+                        if let Some(stack) = source {
+                            for dest in s.player.inventory.slots.iter_mut().flatten() {
+                                dest.merge_from(stack);
+                            }
+                            if stack.is_empty() {
+                                *source = None;
+                            }
+                        }
+                    }
+                }
+            }
+            driver.sync_hud();
+        } else if let Some(action) = hit_test_npc_action(w, h, &v, pos) {
+            match (action, self.npc.npc_id.get()) {
+                (NpcActionButton::Close, _) => self.close_panel(driver),
+                (NpcActionButton::Reforge, 107) => self.panel_action(driver, PanelAction::Reforge),
+                (NpcActionButton::Heal, 18) => self.panel_action(driver, PanelAction::Heal),
+                (NpcActionButton::Crafting, 22) => self.panel_action(driver, PanelAction::Craft),
+                (NpcActionButton::Shop, _) => self.panel_action(driver, PanelAction::Shop),
+                (NpcActionButton::Happiness, _) => {
+                    let mult = calculate_happiness(self.npc.npc_id, self.biome, &self.neighbors)
+                        .price_multiplier;
+                    self.npc
+                        .set_dialogue(format!("Local price multiplier {mult:.2}"));
+                }
+                _ => self.npc.set_dialogue("This service is unavailable."),
+            }
+        } else {
+            let p = gear_pitch(w, h, &v);
+            let y = pos.y as i32 - (h / 5).min(124) as i32;
+            let x = pos.x as i32;
+            let left = w as i32 - 4 * p;
+            if self.equipment.tab == EquipmentTab::Housing {
+                if (left..left + p).contains(&x) && (p..2 * p).contains(&y) {
+                    self.equipment.select_housing_tool(None);
+                    return true;
+                }
+                for (i, &(id, _, _)) in self.housing.iter().take(32).enumerate() {
+                    if Rect::new(
+                        left + (i % 4) as i32 * p,
+                        2 * p + (i / 4) as i32 * p * 5 / 4,
+                        p as u32,
+                        p as u32,
+                    )
+                    .contains(IVec2::new(x, y))
+                    {
+                        self.equipment.select_housing_tool(Some(id));
+                        return true;
+                    }
+                }
+                if hit_test_inventory_slot(w, h, &v, pos).is_some()
+                    || hit_test_chest_slot(w, h, &v, pos).is_some()
+                    || hit_test_shop_slot(w, h, &v, pos).is_some()
+                    || hit_test_crafting_slot(w, h, &v, pos).is_some()
+                {
+                    return false;
+                }
+                let tile = world_to_tile(driver.camera.screen_to_world(pos));
+                let s = &mut driver.session;
+                if self.equipment.housing_query_mode {
+                    let msg = match s.check_housing_at(tile) {
+                        Ok(_) => "Suitable housing".into(),
+                        Err(e) => format!("Invalid housing ({e:?})"),
+                    };
+                    self.push_chat(msg, Color::WHITE);
+                } else if let Some(id) = self.equipment.selected_npc_banner
+                    && let Some((slot, _, _)) =
+                        s.list_town_npc_homes().into_iter().find(|v| v.1 == id)
+                {
+                    let msg = s
+                        .assign_npc_home(slot, tile)
+                        .map_or_else(|e| e, |()| "Home assigned");
+                    self.push_chat(msg, Color::WHITE);
+                } else {
+                    return false;
+                }
+            } else if (left + p..left + 4 * p).contains(&x) && (2 * p..12 * p).contains(&y) {
+                let row = (y / p - 2) as usize;
+                let col = (x - left) / p;
+                let inv = &mut driver.session.player.inventory;
+                let slot = match (self.equipment.tab, col) {
+                    (EquipmentTab::Armor, 1) => inv.dye.get_mut(row),
+                    (EquipmentTab::Armor, 2) => inv
+                        .vanity_armor
+                        .iter_mut()
+                        .chain(&mut inv.vanity_accessories)
+                        .nth(row),
+                    (EquipmentTab::Armor, 3)
+                        if row >= 3 && (x - left) % p >= p * 2 / 3 && y % p < p / 3 =>
+                    {
+                        self.equipment.toggle_accessory(row - 3);
+                        return true;
+                    }
+                    (EquipmentTab::Equipment, 3) => self.gear.get_mut(row),
+                    (EquipmentTab::Equipment, 2) => self.gear_dyes.get_mut(row),
+                    _ => return false,
+                };
+                if let Some(slot) = slot
+                    && self.cursor.is_none_or(|s| s.stack == 1)
+                {
+                    click_slot(&mut self.cursor, slot, right);
+                }
+            } else {
+                return false;
+            }
         }
         true
     }
@@ -1131,10 +2437,33 @@ mod tests {
     }
 
     fn press_action(ui: &mut PlayUi, driver: &mut GameDriver, index: usize) {
-        let rect = ui.action_rect(driver);
-        let pos = (rect.y..rect.bottom() as i32)
-            .map(|y| Vec2::new(rect.x as f32 + rect.width as f32 / 2., y as f32))
-            .find(|&p| ui.action_hit(driver, p) == Some(index))
+        let scene = ui.scene(driver);
+        let pos = (124..720)
+            .flat_map(|y| {
+                (0..1280)
+                    .step_by(8)
+                    .map(move |x| Vec2::new(x as f32, y as f32))
+            })
+            .find(|&p| {
+                if scene.chest.is_some() {
+                    hit_test_chest_action(1280, 720, &scene, p)
+                        == Some(
+                            [
+                                ChestAction::LootAll,
+                                ChestAction::DepositAll,
+                                ChestAction::QuickStack,
+                                ChestAction::Close,
+                            ][index],
+                        )
+                } else {
+                    hit_test_npc_action(1280, 720, &scene, p)
+                        == Some(if ui.npc.npc_id.get() == 18 {
+                            NpcActionButton::Heal
+                        } else {
+                            NpcActionButton::Reforge
+                        })
+                }
+            })
             .unwrap();
         assert!(ui.click(driver, pos, false));
     }
@@ -1155,8 +2484,8 @@ mod tests {
         ui.update(&mut driver, false, pos);
         assert_eq!(ui.scene(&driver).chest.unwrap().items.len(), 40);
         assert!(ui.scene(&driver).crafting.is_none());
-        let first = Vec2::new(48., 350.);
-        let slot = Vec2::new(48., 48.);
+        let first = Vec2::new(42., 456.);
+        let slot = Vec2::new(42., 166.);
         driver.session.player.inventory.slots[0] = Some(item(8, 6));
         ui.click(&mut driver, first, false);
         ui.click(&mut driver, slot, false);
@@ -1205,7 +2534,7 @@ mod tests {
         let offer = ui.scene(&driver).shop.unwrap().items[0];
         assert_eq!(offer.item_id, 8);
         assert!(!offer.affordable);
-        let torch = Vec2::new(48., 380.);
+        let torch = Vec2::new(42., 480.);
         ui.click(&mut driver, torch, false);
         assert!(driver.session.player.inventory.slots[0].is_none());
         driver.session.give_player_copper(10_000);
@@ -1221,7 +2550,7 @@ mod tests {
                 .get(),
             8
         );
-        ui.click(&mut driver, Vec2::new(48., 48.), true);
+        ui.click(&mut driver, Vec2::new(42., 166.), true);
         assert_eq!(driver.session.player_copper_balance(), balance + 10);
         assert!(driver.session.player.inventory.slots[0].is_none());
     }
@@ -1240,7 +2569,7 @@ mod tests {
         driver.session.player.inventory.slots[0] = Some(item(3507, 1));
         talk(&mut ui, &mut driver, 107);
         press_action(&mut ui, &mut driver, 0);
-        ui.click(&mut driver, Vec2::new(48., 48.), false);
+        ui.click(&mut driver, Vec2::new(42., 166.), false);
         assert_eq!(driver.session.player_copper_balance(), 970);
         press_action(&mut ui, &mut driver, 0);
         assert!(
@@ -1257,29 +2586,72 @@ mod tests {
         use MenuInput::*;
         let (mut ui, mut driver) = game();
         ui.show_title(&mut driver, "Test");
-        let pos = Vec2::new(640., 324.);
-        ui.update(&mut driver, false, pos);
-        ui.handle_menu_input(&mut driver, Up);
-        ui.update(&mut driver, false, pos);
-        assert!(ui.scene(&driver).menu.unwrap().buttons[3].selected);
-        ui.handle_menu_input(&mut driver, Up);
+        assert!(ui.click(&mut driver, Vec2::new(640., 267.), false));
+        assert_eq!(ui.screen(), AppScreen::CharacterSelect);
         ui.handle_menu_input(&mut driver, Confirm);
-        assert_eq!(ui.screen(), AppScreen::Settings);
+        assert_eq!(ui.screen(), AppScreen::CharacterCreate);
+        ui.screen_hit(&mut driver, ScreenHit::CharCreateNameField, false);
+        for ch in "Test星x".chars() {
+            ui.handle_text_input(ch);
+        }
+        ui.handle_backspace();
         ui.handle_menu_input(&mut driver, Confirm);
-        assert!(ui.touch_enabled(false));
-        ui.handle_menu_input(&mut driver, Back);
-        assert!(ui.click(&mut driver, pos, false));
-        assert_eq!(ui.screen(), AppScreen::WorldSelect);
         ui.handle_menu_input(&mut driver, Confirm);
-        assert!(!driver.paused);
-        ui.handle_menu_input(&mut driver, Back);
-        assert_eq!(ui.screen(), AppScreen::Pause);
-        ui.handle_menu_input(&mut driver, Confirm);
-        assert!(!driver.paused);
+        assert!(
+            matches!(ui.take_request(),Some(PlayRequest::CreateCharacter(c)) if c.name=="Test星")
+        );
+        assert!(ui.menu.characters.is_empty());
+        ui.set_screen(AppScreen::InGame);
+        driver.paused = false;
         for key in [Back, Down, Confirm] {
             ui.handle_menu_input(&mut driver, key);
         }
         assert_eq!(ui.take_request(), Some(PlayRequest::SaveAndQuit));
-        assert_eq!(ui.take_request(), None);
+    }
+    #[test]
+    fn hover_and_bestiary_use_the_rendered_slots() {
+        let (mut ui, mut driver) = game();
+        driver.session.player.inventory.slots[0] = Some(item(8, 4));
+        driver.ui.inventory.open = true;
+        ui.update(&mut driver, false, Vec2::new(36., 160.));
+        assert!(
+            ui.scene(&driver).tooltip.unwrap().lines[0]
+                .text
+                .contains("8")
+        );
+        let card = ui.bestiary.entries[0].npc_id;
+        driver
+            .session
+            .progression
+            .bestiary
+            .register_kill(NpcId::new(card).unwrap(), false);
+        assert!(ui.click(&mut driver, Vec2::new(36., 340.), false));
+        ui.update(&mut driver, false, Vec2::ZERO);
+        assert!(ui.bestiary.open);
+        assert_eq!(ui.bestiary.entries[0].kills, 1);
+        assert!(ui.hovered_tooltip.is_none());
+        ui.handle_menu_input(&mut driver, MenuInput::Back);
+        assert!(!ui.bestiary.open && !driver.paused);
+    }
+    #[test]
+    fn journey_only_duplicates_researched_items() {
+        let (mut ui, mut driver) = game();
+        let id = item(8, 1).item_id;
+        driver.session.difficulty = DifficultyMode::Journey;
+        driver
+            .session
+            .progression
+            .journey
+            .research
+            .sacrifice(id, 1, 1);
+        ui.update(&mut driver, false, Vec2::ZERO);
+        ui.journey.open();
+        ui.screen_hit(&mut driver, ScreenHit::JourneyDuplicateItem(8), true);
+        ui.screen_hit(&mut driver, ScreenHit::JourneyTimeFreeze, false);
+        assert_eq!(driver.session.player.inventory.count_item(id), 1);
+        assert!(driver.session.progression.journey.powers.time_frozen);
+        driver.session.difficulty = DifficultyMode::Classic;
+        ui.screen_hit(&mut driver, ScreenHit::JourneyDuplicateItem(8), true);
+        assert_eq!(driver.session.player.inventory.count_item(id), 1);
     }
 }
