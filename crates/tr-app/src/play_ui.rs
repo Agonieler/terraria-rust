@@ -3,10 +3,14 @@
 
 use crate::{
     game_driver::{DriverSound, GameDriver, player_center, world_to_tile},
+    mod_bridge::ActiveModHost,
     save_manager::SaveManager,
     texture_cache::TextureCache,
     ui_renderer::*,
-    ui_screens::{ScreenHit, ScreenRenderContext, hit_test_screen, render_screen},
+    ui_screens::{
+        MOD_ROWS, ModRow, ScreenHit, ScreenRenderContext, WorkshopView, hit_test_screen,
+        render_screen_with_mods,
+    },
 };
 use std::path::{Path, PathBuf};
 use tr_core::{Color, IVec2, ItemId, NpcId, Rect, Vec2};
@@ -36,7 +40,7 @@ use tr_ui::{
         AppScreen, CHARACTER_NAME_MAX, CharacterColor, CharacterCreateState, ChatBoxState,
         ChatLine, ChestPanelState, CursorStack, DeathOverlayState, EquipmentPanelState,
         EquipmentTab, MenuAction, MenuController, MenuInput, MultiplayerMode, NpcActionButton,
-        NpcDialogPanelState, SaveTarget, ShopItem, WORLD_NAME_MAX, WORLD_SEED_MAX,
+        NpcDialogPanelState, SaveTarget, ShopItem, WORLD_NAME_MAX, WORLD_SEED_MAX, WorkshopTab,
         WorldCreateState, left_click_slot, right_click_slot,
     },
     settings::Settings,
@@ -133,6 +137,12 @@ pub enum PlayRequest {
         password: String,
     },
     SendChat(String),
+    ToggleMod(usize),
+    MoveModPriority {
+        index: usize,
+        delta: i32,
+    },
+    ReloadMods,
     ApplyAudioVolumes {
         master: f32,
         music: f32,
@@ -157,6 +167,7 @@ pub struct PlayUi {
     pub hovered_tooltip: Option<TooltipCard>,
     pub active_text_field: Option<TextInputTarget>,
     pub menu: MenuController,
+    pub(crate) workshop: WorkshopView,
     loadouts: [PlayerInventory; 3],
     pub(crate) gear: [Option<ItemStack>; 5],
     pub(crate) gear_dyes: [Option<ItemStack>; 5],
@@ -231,6 +242,7 @@ impl PlayUi {
             animation: 0,
             rename: None,
             copied_seed: None,
+            workshop: WorkshopView::default(),
             menu: MenuController {
                 screen: AppScreen::InGame,
                 home: AppScreen::MainMenu,
@@ -715,6 +727,44 @@ impl PlayUi {
             .and_then(|i| self.menu.characters.get(i))
             .map(|s| PathBuf::from(&s.path_hint))
     }
+    pub fn sync_mods(&mut self, mods: &ActiveModHost) {
+        mods.sync_workshop_ui(&mut self.menu.workshop);
+        self.menu.workshop.tab = WorkshopTab::ModPacks;
+        if self.screen() == AppScreen::Workshop {
+            self.menu.selection = self.menu.selection.min(self.menu.option_count() - 1);
+        }
+        let report = mods.report();
+        self.workshop = WorkshopView {
+            wasm_active: report.wasm_active,
+            error: report.errors.into_iter().next(),
+            status: String::new(),
+            rows: mods
+                .manager
+                .mods
+                .iter()
+                .map(|entry| {
+                    let manifest = &entry.package.manifest;
+                    ModRow {
+                        author: format!("by {}", manifest.author),
+                        description: manifest.description.clone(),
+                        contents: format!(
+                            "{}+{} Items   +{} Recipes   +{} NPCs",
+                            if entry.package.wasm_bytes.is_some() {
+                                "[Wasm]   "
+                            } else {
+                                ""
+                            },
+                            manifest.items.len(),
+                            manifest.recipes.len(),
+                            manifest.npcs.len()
+                        ),
+                    }
+                })
+                .collect(),
+        };
+        self.last = None;
+    }
+
     pub fn sync_saves(&mut self, mgr: &SaveManager) {
         let selected = self.selected_player_path();
         match (mgr.list_character_summaries(), mgr.list_world_summaries()) {
@@ -837,7 +887,7 @@ impl PlayUi {
                         .unwrap_or(input.trim())
                         .trim();
                     if !text.is_empty() {
-                        if driver.live_client.is_some() {
+                        if driver.live_client.is_some() || text.starts_with('/') {
                             self.request = Some(PlayRequest::SendChat(text.into()));
                         } else {
                             self.push_chat(text, Color::WHITE);
@@ -957,6 +1007,16 @@ impl PlayUi {
                 return;
             }
         }
+        // MenuController toggles packs locally. Native mods must be persisted
+        // and applied by the host for keyboard and pointer input alike.
+        if self.screen() == AppScreen::Workshop
+            && input == Confirm
+            && self.menu.workshop.tab == WorkshopTab::ModPacks
+            && let Some(index) = self.menu.selection.checked_sub(2)
+        {
+            self.request = Some(PlayRequest::ToggleMod(index));
+            return;
+        }
         let old = self.screen();
         if let Some(action) = self.menu.handle_input(input) {
             self.action(action);
@@ -978,6 +1038,21 @@ impl PlayUi {
             self.journey.scroll_duplication_rows(delta);
         } else if self.screen() == AppScreen::Achievements {
             self.achievements.scroll_by(delta);
+        } else if self.screen() == AppScreen::Workshop {
+            let visible = if self.menu.workshop.tab == WorkshopTab::ModPacks {
+                MOD_ROWS
+            } else {
+                7
+            };
+            let count = self.menu.workshop.packs().len();
+            if count > visible {
+                self.menu.selection = self
+                    .menu
+                    .selection
+                    .max(visible + 1)
+                    .saturating_add_signed(delta as isize)
+                    .clamp(visible + 1, count + 1);
+            }
         } else if matches!(
             self.screen(),
             AppScreen::CharacterSelect | AppScreen::WorldSelect
@@ -1166,10 +1241,21 @@ impl PlayUi {
                 _ => j.set_difficulty_slider(0.5 + 2.5 * value),
             },
             JourneyClose => j.close(),
-            WorkshopTab(t) => m.workshop.tab = t,
-            WorkshopTogglePack(i) => {
-                m.workshop.toggle(i);
+            WorkshopTab(t) => {
+                m.workshop.tab = t;
+                m.selection = usize::from(t == tr_ui::menus::WorkshopTab::ModPacks);
             }
+            WorkshopTogglePack(i) => {
+                if m.workshop.tab == tr_ui::menus::WorkshopTab::ModPacks {
+                    self.request = Some(PlayRequest::ToggleMod(i));
+                } else {
+                    m.workshop.toggle(i);
+                }
+            }
+            WorkshopMovePack { index, delta } => {
+                self.request = Some(PlayRequest::MoveModPriority { index, delta });
+            }
+            WorkshopReload => self.request = Some(PlayRequest::ReloadMods),
             ContentOnboardingContinue => self.handle_menu_input(driver, MenuInput::Confirm),
         }
         self.apply_journey(driver);
@@ -1540,10 +1626,11 @@ impl PlayUi {
             render_full_ui(image, cache, &self.scene(driver))?;
         }
         if self.screen() != AppScreen::InGame || self.modal() {
-            render_screen(
+            render_screen_with_mods(
                 image,
                 cache,
                 &self.context(self.last.as_ref().map_or(Vec2::ZERO, |s| s.pointer)),
+                Some(&self.workshop),
             );
         }
         Ok(())
@@ -2579,6 +2666,50 @@ mod tests {
                 .is_some()
         );
         assert_eq!(driver.session.player_copper_balance(), 937);
+    }
+
+    #[test]
+    fn workshop_requests_use_absolute_mod_indices_and_leave_resource_packs_local() {
+        use tr_ui::menus::WorkshopPack;
+        let (mut ui, mut driver) = game();
+        ui.set_screen(AppScreen::Workshop);
+        let pack = WorkshopPack {
+            name: "Test".into(),
+            enabled: true,
+        };
+        ui.menu.workshop.resource_packs.push(pack.clone());
+        ui.menu.workshop.mod_packs = vec![pack; 6];
+        ui.click(&mut driver, Vec2::new(390., 200.), false);
+        assert!(!ui.menu.workshop.resource_packs[0].enabled);
+        assert_eq!(ui.take_request(), None);
+        ui.click(&mut driver, Vec2::new(500., 120.), false);
+        ui.handle_menu_input(&mut driver, MenuInput::Down);
+        ui.handle_menu_input(&mut driver, MenuInput::Confirm);
+        assert_eq!(ui.take_request(), Some(PlayRequest::ToggleMod(0)));
+        assert!(ui.menu.workshop.mod_packs[0].enabled);
+        ui.click(&mut driver, Vec2::new(1080., 224.), false);
+        assert_eq!(ui.take_request(), None);
+        assert!(ui.scroll(2));
+        for (x, y, request) in [
+            (940., 240., PlayRequest::ToggleMod(2)),
+            (
+                1080.,
+                224.,
+                PlayRequest::MoveModPriority {
+                    index: 2,
+                    delta: -1,
+                },
+            ),
+            (
+                1080.,
+                270.,
+                PlayRequest::MoveModPriority { index: 2, delta: 1 },
+            ),
+            (775., 675., PlayRequest::ReloadMods),
+        ] {
+            assert!(ui.click(&mut driver, Vec2::new(x, y), false));
+            assert_eq!(ui.take_request(), Some(request));
+        }
     }
 
     #[test]

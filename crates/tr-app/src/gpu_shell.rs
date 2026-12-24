@@ -4,16 +4,20 @@
 use crate::{
     audio_output::{LiveAudioOutput, load_bindings},
     entity_renderer::{EntityScene, PlayerVisual},
-    game_driver::{FIXED_DT, FrameControl, GameDriver, RawDesktopInput},
+    game_driver::{
+        FIXED_DT, FrameControl, GameDriver, MAX_FRAME_DT, MAX_TICKS_PER_FRAME, RawDesktopInput,
+        player_center, world_to_tile,
+    },
     gpu_scene::GpuSceneCompiler,
     live_client::{LiveClient, LiveClientConfig, RemotePlayer},
+    mod_bridge::ActiveModHost,
     play_ui::{PlayRequest, PlayUi, touch_layout},
     save_bridge::{apply_session_to_world, player_to_session, session_to_player, world_to_session},
     save_manager::{self, SaveManager},
     texture_cache::TextureCache,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -33,19 +37,20 @@ use tr_protocol::{
 };
 use tr_render::{atlas::CompiledFrame, gpu::WgpuRenderer, software::RgbaImage};
 use tr_sim::{
+    bosses::{BossPhase, ExtraBossPhase},
     catalog::GameCatalog,
     combat::DifficultyMode,
     events::MoonPhase,
     inventory::ItemStack,
     npc::{Npc, vanilla_template},
     particles::CombatTextKind,
-    recipes::VanillaRecipeBook,
+    recipes::{RecipeRegistry, VanillaRecipeBook},
     session::{ChestData, GameSession},
     tiles::{TileCell, WorldTiles},
     worldgen::{EvilKind, WorldGenConfig, WorldSize, generate_world},
 };
 use tr_ui::{
-    MapMode, Touch,
+    ButtonAction, MapMode, Touch,
     menus::{AppScreen, MenuInput, MultiplayerMode, SaveTarget},
 };
 use winit::{
@@ -362,12 +367,21 @@ fn load_player_file(path: PathBuf) -> Result<(PathBuf, PlayerFile), String> {
     Ok((path, file))
 }
 
+// Match the driver's tolerance for fractional ticks split across redraws.
+const STEP_TOLERANCE: f32 = 1e-5;
+
 struct PlaySession {
     driver: GameDriver,
     header: WorldHeader,
     cache: TextureCache,
     compiler: GpuSceneCompiler,
     ui: PlayUi,
+    mods: ActiveModHost,
+    // Injection is additive. Restore these on changes so removed definitions
+    // disappear without rebuilding recipe groups or resetting the world.
+    base_catalog: Option<GameCatalog>,
+    base_recipes: RecipeRegistry,
+    next_item_use: u64,
     local_world: Option<(PathBuf, World)>,
     player: Option<(PathBuf, PlayerFile)>,
     local_slot: Option<u8>,
@@ -480,7 +494,11 @@ impl PlaySession {
             ui.show_title(&mut driver, &header.name);
         }
         ui.sync_saves(&saves);
-        Ok(Self {
+        let mut game = Self {
+            mods: ActiveModHost::load_from_dir(saves.mods_dir()),
+            base_catalog: driver.session.catalog.clone(),
+            base_recipes: driver.session.recipes.clone(),
+            next_item_use: 0,
             ui,
             player,
             local_world,
@@ -490,7 +508,272 @@ impl PlaySession {
             header,
             compiler: GpuSceneCompiler::new(),
             cache: TextureCache::new(&config.content_dir),
-        })
+        };
+        game.load_world_mods();
+        Ok(game)
+    }
+
+    fn push_mod_chat(&mut self, lines: Vec<(String, Color)>) {
+        for (text, color) in lines {
+            self.ui.push_chat(text, color);
+        }
+    }
+
+    // A dense release-329 catalog has no gaps for the bridge's bounded
+    // ItemIds. Only offer records identical to air and unreferenced by the
+    // loaded world, player, drops or crafting data, in the session copy.
+    fn reserve_mod_items(&mut self) {
+        use tr_core::{ITEM_COUNT, ItemId};
+        use tr_sim::catalog::ItemDef;
+        let session = &mut self.driver.session;
+        let Some(catalog) = session
+            .catalog
+            .as_mut()
+            .filter(|c| c.items.len() == ITEM_COUNT)
+        else {
+            return;
+        };
+        let packages = self.mods.manager.enabled_packages();
+        let count = packages
+            .iter()
+            .map(|p| p.manifest.items.len())
+            .sum::<usize>();
+        if count == 0 {
+            return;
+        }
+        let Some(&air) = catalog.item(ItemId::MIN) else {
+            return;
+        };
+        let mut used = BTreeSet::from([ItemId::MIN]);
+        let inv = &session.player.inventory;
+        for stacks in [
+            &inv.slots[..],
+            &inv.armor,
+            &inv.accessories,
+            &inv.vanity_armor,
+            &inv.vanity_accessories,
+            &inv.dye,
+            &self.ui.gear,
+            &self.ui.gear_dyes,
+        ] {
+            used.extend(stacks.iter().flatten().map(|s| s.item_id));
+        }
+        used.extend(inv.trash_slot.map(|s| s.item_id));
+        for chest in &session.chests {
+            used.extend(chest.items.iter().flatten().map(|s| s.item_id));
+        }
+        used.extend(
+            session
+                .dropped_items
+                .items
+                .iter()
+                .filter(|d| d.active)
+                .map(|d| d.stack.item_id),
+        );
+        used.extend(catalog.tiles.iter().filter_map(|t| t.drop_item));
+        used.extend(catalog.walls.iter().filter_map(|w| w.drop_item));
+        for group in session.recipes.groups() {
+            used.extend(&group.accepted_items);
+        }
+        for recipe in session.recipes.recipes() {
+            used.insert(recipe.output_item);
+            used.extend(recipe.ingredients.iter().map(|i| i.item_id));
+        }
+        for package in packages {
+            for recipe in &package.manifest.recipes {
+                for item in std::iter::once(&recipe.result)
+                    .chain(recipe.ingredients.iter().map(|(item, _)| item))
+                {
+                    if let tr_mod::manifest::ItemRef::Vanilla(raw) = item
+                        && let Ok(id) = ItemId::new(*raw)
+                    {
+                        used.insert(id);
+                    }
+                }
+            }
+        }
+        let available: BTreeSet<_> = catalog
+            .items
+            .iter()
+            .filter(|item| !used.contains(&item.id) && **item == ItemDef { id: item.id, ..air })
+            .map(|item| item.id)
+            .take(count)
+            .collect();
+        if available.len() == count {
+            catalog.items.retain(|item| !available.contains(&item.id));
+        }
+    }
+
+    fn load_world_mods(&mut self) {
+        self.next_item_use = 0;
+        self.reserve_mod_items();
+        self.mods.apply_to_session(&mut self.driver.session);
+        let mut chat = Vec::new();
+        self.mods.on_world_load(&mut self.driver.session, &mut chat);
+        self.push_mod_chat(chat);
+        self.ui.sync_mods(&self.mods);
+    }
+
+    fn refresh_mods(&mut self, status: String) {
+        let session = &mut self.driver.session;
+        session.catalog.clone_from(&self.base_catalog);
+        session.recipes.clone_from(&self.base_recipes);
+        self.reserve_mod_items();
+        self.mods.apply_to_session(&mut self.driver.session);
+        self.ui.sync_mods(&self.mods);
+        self.ui.menu.last_error = None;
+        self.ui.push_chat(&status, Color::rgb(122, 255, 167));
+        self.ui.workshop.status = status;
+        if let Some(error) = self.ui.workshop.error.clone() {
+            self.ui.push_chat(error, Color::rgb(255, 165, 145));
+        }
+    }
+
+    // The driver normally batches several ticks into one summary. Interleave
+    // guest mutations with fixed steps so the next tick observes them, even
+    // during a slow redraw. Input::frame consumes presses but retains holds.
+    fn advance(&mut self, dt: f32, input: &mut Input) {
+        if self.driver.paused || self.ui.screen() != AppScreen::InGame {
+            self.driver
+                .step_frame(dt, input.frame(self.driver.viewport));
+            return;
+        }
+        let elapsed = self.driver.accumulator + dt.min(MAX_FRAME_DT);
+        let steps = (((elapsed + STEP_TOLERANCE) / FIXED_DT) as u32).min(MAX_TICKS_PER_FRAME);
+        self.driver.accumulator = 0.;
+        for _ in 0..steps {
+            self.step_with_mods(input.frame(self.driver.viewport));
+        }
+        self.driver.accumulator = (elapsed - steps as f32 * FIXED_DT).max(0.);
+    }
+
+    fn step_with_mods(&mut self, input: FrameControl) {
+        // SessionTickSummary exposes counts, so retain the target and IDs
+        // before mining, consumption or a hotbar change can erase them.
+        let session = &self.driver.session;
+        let center = player_center(session);
+        let (aim, primary, secondary, heal) = match &input {
+            FrameControl::Desktop(raw) => (
+                self.driver.camera.screen_to_world(raw.cursor_screen),
+                raw.primary_held || raw.primary_just_pressed,
+                raw.secondary_just_pressed,
+                raw.quick_heal,
+            ),
+            FrameControl::Mobile { touches, .. } => {
+                // Preview the same stick sample without consuming its edges.
+                let frame = self.driver.touch.clone().update(touches);
+                let len = frame.aim.length_squared().sqrt();
+                let aim = if frame.aim_active && len > 0.001 {
+                    // GameDriver aims twelve tiles along the mobile stick.
+                    center + frame.aim * (192. / len)
+                } else {
+                    center
+                };
+                (
+                    aim,
+                    frame.auto_fire || frame.held(ButtonAction::Interact),
+                    frame.pressed(ButtonAction::SmartCursor),
+                    frame.pressed(ButtonAction::QuickHeal),
+                )
+            }
+        };
+        let tile = world_to_tile(aim);
+        let mined = session.world.get(tile).and_then(|cell| cell.active);
+        let slots = session.player.inventory.slots;
+        let mut npcs: Vec<_> = session
+            .npcs
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, npc)| npc.active && npc.life > 0)
+            .map(|(slot, npc)| (slot, npc.npc_id))
+            .collect();
+        let boss_alive = session
+            .active_boss
+            .as_ref()
+            .is_some_and(|b| b.phase.is_alive())
+            || session
+                .active_extra_boss
+                .as_ref()
+                .is_some_and(|b| !b.phase.is_terminal());
+
+        let result = self.driver.step_frame(FIXED_DT, input);
+        if result.ticks == 0 {
+            return;
+        }
+        let session = &mut self.driver.session;
+        // Resolve all deltas before a guest can spawn into a vacated slot.
+        npcs.retain(|&(slot, id)| {
+            let npc = &session.npcs.slots[slot];
+            !npc.active && npc.life <= 0 && npc.npc_id == id
+        });
+        let boss = boss_alive.then(|| defeated_boss(session)).flatten();
+        let inv = &session.player.inventory;
+        let consumed = |stack: &ItemStack| {
+            let id = stack.item_id;
+            slots
+                .iter()
+                .flatten()
+                .filter(|s| s.item_id == id)
+                .map(|s| u32::from(s.stack))
+                .sum::<u32>()
+                > inv.count_item(id)
+        };
+        let potion = heal
+            .then(|| {
+                slots.iter().flatten().find(|s| {
+                    session
+                        .catalog()
+                        .and_then(|c| c.item(s.item_id))
+                        .is_some_and(|def| def.heal_life > 0)
+                        && consumed(s)
+                })
+            })
+            .flatten();
+        let selected = slots[inv.selected_hotbar];
+        // A held button is not a use. Observe the successful animation or
+        // consumption and respect the definition's reuse interval.
+        let used = potion.or_else(|| {
+            selected.as_ref().filter(|stack| {
+                result.tiles_placed != 0
+                    || ((secondary || (primary && mined.is_none()))
+                        && (consumed(stack)
+                            || (session.player_anim.item_offset != Vec2::ZERO
+                                && session.tick >= self.next_item_use)))
+            })
+        });
+        let mut chat = Vec::new();
+        if let Some(stack) = used {
+            let time = session
+                .catalog()
+                .and_then(|c| c.item(stack.item_id))
+                .map_or(17, |def| def.use_time);
+            self.next_item_use = session.tick.saturating_add(u64::from(time));
+            self.mods.on_player_use_item(
+                stack.item_id.get(),
+                center.x,
+                center.y,
+                session,
+                &mut chat,
+            );
+        }
+        if result.tiles_mined > 0
+            && let Some(id) = mined
+        {
+            self.mods
+                .on_tile_mined(id.get(), tile.x, tile.y, session, &mut chat);
+        }
+        for (slot, id) in npcs {
+            let pos = session.npcs.slots[slot].center();
+            self.mods
+                .on_npc_killed(id.get(), pos.x, pos.y, session, &mut chat);
+        }
+        if let Some((id, pos)) = boss {
+            self.mods
+                .on_npc_killed(id.get(), pos.x, pos.y, session, &mut chat);
+        }
+        self.mods.on_tick(session, &mut chat);
+        self.push_mod_chat(chat);
     }
 
     fn save(&mut self, explicit: bool) -> Result<(), String> {
@@ -570,8 +853,8 @@ impl PlaySession {
 
     fn replace_world(&mut self, mut session: GameSession, header: WorldHeader) {
         let old = &mut self.driver;
-        session.catalog = old.session.catalog.take();
-        session.recipes = std::mem::take(&mut old.session.recipes);
+        session.catalog.clone_from(&self.base_catalog);
+        session.recipes.clone_from(&self.base_recipes);
         if let Some((_, file)) = &self.player {
             equip_player(&mut session, file, &header);
         }
@@ -602,6 +885,7 @@ impl PlaySession {
         self.compiler = GpuSceneCompiler::new();
         self.local_world = None;
         self.local_slot = None;
+        self.load_world_mods();
     }
 
     fn drain_live_events(&mut self, npc_slot: Option<i16>) {
@@ -711,6 +995,18 @@ impl PlaySession {
             Some(&scene),
         )
     }
+}
+
+// Multipart encounters live outside the NPC pool and can also despawn.
+fn defeated_boss(session: &GameSession) -> Option<(NpcId, Vec2)> {
+    if let Some(boss) = &session.active_boss
+        && boss.phase == BossPhase::Defeated
+    {
+        let id = session.loot_db.boss_by_name(boss.kind.name())?.npc_id;
+        return Some((id, boss.parts.first()?.center()));
+    }
+    let boss = session.active_extra_boss.as_ref()?;
+    (boss.phase == ExtraBossPhase::Defeated).then(|| (boss.kind.npc_id(), boss.parts[0].center()))
 }
 
 fn sync_npc(session: &mut GameSession, remote: &crate::live_client::SyncedNpc) {
@@ -1401,6 +1697,8 @@ impl Input {
                     if delta.length_squared() < (pitch * 0.6).powi(2) {
                         game.ui
                             .click(driver, start, time.elapsed() >= Duration::from_millis(450));
+                    } else if game.ui.screen() == AppScreen::Workshop {
+                        game.ui.scroll((delta.y / (pitch * 2.)).round() as i32);
                     } else if driver.ui.inventory.open && !driver.paused {
                         driver
                             .ui
@@ -1796,7 +2094,43 @@ impl TerrariaApp {
                 game.driver.paused = true;
                 self.release_input();
             }
+            PlayRequest::ToggleMod(index) => {
+                let enabled = game
+                    .mods
+                    .toggle_mod_at(index)
+                    .ok_or("Mod no longer available")?;
+                let name = &game.mods.manager.mods[index].package.manifest.name;
+                game.refresh_mods(format!(
+                    "{name} {}",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+            }
+            PlayRequest::MoveModPriority { index, delta } => {
+                if !game.mods.move_mod_priority(index, delta) {
+                    return Err("Cannot move mod beyond the load order".into());
+                }
+                let target = index
+                    .saturating_add_signed(delta as isize)
+                    .min(game.mods.manager.mods.len() - 1);
+                if game.ui.screen() == AppScreen::Workshop {
+                    game.ui.menu.selection = target + 2;
+                }
+                let name = &game.mods.manager.mods[target].package.manifest.name;
+                game.refresh_mods(format!("{name} moved to #{}", target + 1));
+            }
+            PlayRequest::ReloadMods => {
+                let report = game.mods.reload();
+                game.refresh_mods(format!("Mods reloaded ({} enabled)", report.mods_enabled));
+            }
             PlayRequest::SendChat(text) => {
+                let mut chat = Vec::new();
+                let handled =
+                    game.mods
+                        .try_chat_command(&text, &mut game.driver.session, &mut chat);
+                game.push_mod_chat(chat);
+                if handled {
+                    return Ok(false);
+                }
                 if let Some(client) = &mut game.driver.live_client {
                     client.send_chat_message(&text).map_err(|e| e.to_string())?;
                 }
@@ -1875,10 +2209,11 @@ impl TerrariaApp {
         // tick. Do not consume a press until the driver can act on it.
         if self.connection.is_some() && driver.live_client.is_none() {
             self.last_step = now;
-        } else if dt + driver.accumulator >= FIXED_DT {
-            driver.step_frame(dt, self.input.frame(driver.viewport));
+        } else if dt + driver.accumulator + STEP_TOLERANCE >= FIXED_DT {
+            self.game.advance(dt, &mut self.input);
             self.last_step = now;
         }
+        let driver = &mut self.game.driver;
         // The UI state has already applied toggle intents in step_frame.
         driver.ui.take_commands();
         if let Some(connection) = &self.connection
@@ -2222,13 +2557,248 @@ mod tests {
     }
 
     #[test]
+    fn full_catalog_uses_only_unreferenced_air_records_in_the_session_copy() {
+        use tr_core::{ITEM_COUNT, ItemId};
+        use tr_sim::catalog::ItemDef;
+        let dir = Scratch::new("dense-catalog");
+        let mut catalog = GameCatalog::starter_vanilla();
+        let template = catalog.items[0];
+        // The same definition at every ID except one distinct record.
+        catalog.items = (0..ITEM_COUNT)
+            .map(|i| ItemDef {
+                id: ItemId::new(i as u16).unwrap(),
+                damage: if i == 1 { 1024 } else { 0 },
+                ..template
+            })
+            .collect();
+        let mut config = PlayConfig::new(dir.0.clone());
+        config.start_in_menu = true;
+        let path = dir.0.join("catalog.trcat");
+        fs::write(&path, catalog.to_bytes()).unwrap();
+        config.catalog_path = Some(path.clone());
+        let game = PlaySession::load(&config, SaveManager::from_root(&dir.0)).unwrap();
+        assert_eq!(game.mods.report().items_injected, 5);
+        let active = game.driver.session.catalog().unwrap();
+        assert_eq!(active.items.len(), ITEM_COUNT);
+        assert_eq!(active.items[1], catalog.items[1]);
+        for stack in game.driver.session.player.inventory.slots.iter().flatten() {
+            assert_eq!(active.item(stack.item_id), catalog.item(stack.item_id));
+        }
+        assert_eq!(game.base_catalog.as_ref(), Some(&catalog));
+        assert_eq!(fs::read(path).unwrap(), catalog.to_bytes());
+    }
+
+    #[test]
+    fn workshop_changes_persist_and_world_replacement_runs_enabled_hooks_in_order() {
+        let dir = Scratch::new("workshop");
+        let mut app = dir.app();
+        let base = app.game.base_recipes.len();
+        assert_eq!(app.game.driver.session.recipes.len(), base + 3);
+        assert_eq!(app.game.ui.chat.messages.len(), 2);
+        assert!(app.game.ui.chat.messages[0].text.contains("VeinMiner"));
+        app.game.ui.set_screen(AppScreen::Workshop);
+        app.handle_ui_requests(PlayRequest::MoveModPriority {
+            index: 1,
+            delta: -1,
+        })
+        .unwrap();
+        assert!(
+            app.game.ui.menu.workshop.packs()[0]
+                .name
+                .starts_with("Starlight")
+        );
+        app.handle_ui_requests(PlayRequest::ToggleMod(0)).unwrap();
+        app.handle_ui_requests(PlayRequest::ReloadMods).unwrap();
+        assert!(!app.game.ui.menu.workshop.packs()[0].enabled);
+        assert_eq!(app.game.ui.workshop.wasm_active, 1);
+        assert_eq!(app.game.driver.session.recipes.len(), base);
+        assert!(
+            app.game
+                .ui
+                .chat
+                .messages
+                .last()
+                .unwrap()
+                .text
+                .contains("reloaded")
+        );
+        app.handle_ui_requests(PlayRequest::SendChat("/starlight".into()))
+            .unwrap();
+        assert_eq!(app.game.ui.chat.messages.last().unwrap().text, "/starlight");
+        app.handle_ui_requests(PlayRequest::ToggleMod(0)).unwrap();
+        let session =
+            GameSession::from_tiles(WorldTiles::new(100, 80), IVec2::new(50, 32), 36, 48, 70);
+        app.game.replace_world(session, app.game.header.clone());
+        assert_eq!(app.game.driver.session.recipes.len(), base + 3);
+        assert_eq!(app.game.ui.workshop.wasm_active, 2);
+        let chat = &app.game.ui.chat.messages;
+        assert_eq!(chat.len(), 2);
+        assert!(chat[0].text.contains("Starlight"));
+        assert!(chat[1].text.contains("VeinMiner"));
+    }
+
+    #[test]
+    fn local_starlight_chat_grants_items_buff_and_colored_reply_then_fires_on_use() {
+        let dir = Scratch::new("starlight");
+        let mut app = dir.app();
+        let game = &mut app.game;
+        game.ui.set_screen(AppScreen::InGame);
+        game.driver.paused = false;
+        let before = game.ui.chat.messages.len();
+        app.input.key(KeyCode::Enter, true, game);
+        app.input.keyboard(
+            PhysicalKey::Code(KeyCode::Slash),
+            Some("/starlight"),
+            true,
+            false,
+            game,
+        );
+        app.input.key(KeyCode::Enter, true, game);
+        let request = game.ui.take_request().unwrap();
+        assert_eq!(request, PlayRequest::SendChat("/starlight".into()));
+        app.handle_ui_requests(request).unwrap();
+        let game = &mut app.game;
+        assert_eq!(game.ui.chat.messages.len(), before + 1);
+        let reply = &game.ui.chat.messages[before];
+        assert!(reply.text.contains("Starlight Greatsword"));
+        assert_eq!(reply.color, Color::rgb(100, 255, 210));
+        let player = &mut game.driver.session.player;
+        let sword = game.mods.item_id(10_000).unwrap();
+        assert_eq!(player.inventory.count_item(sword), 1);
+        assert_eq!(
+            player
+                .inventory
+                .count_item(game.mods.item_id(10_004).unwrap()),
+            5
+        );
+        assert_eq!(
+            player
+                .buffs
+                .remaining_ticks(tr_core::BuffId::new(5).unwrap()),
+            Some(18_000)
+        );
+        let slot = player
+            .inventory
+            .slots
+            .iter()
+            .position(|s| s.is_some_and(|s| s.item_id == sword))
+            .unwrap();
+        player.inventory.select_hotbar(slot);
+        app.input.desktop.primary_held = true;
+        game.advance(3. * FIXED_DT, &mut app.input);
+        assert_eq!(game.driver.session.tick, 3);
+        assert_eq!(game.mods.sound_requests, [1]);
+        assert_eq!(game.driver.session.projectiles.active_count(), 3);
+    }
+
+    #[test]
+    fn mining_and_npc_death_dispatch_once_from_gameplay() {
+        let dir = Scratch::new("mod-events");
+        let mut app = dir.app();
+        let game = &mut app.game;
+        game.ui.set_screen(AppScreen::InGame);
+        game.driver.paused = false;
+        let ore = tr_core::TileId::new(7).unwrap();
+        let pos = IVec2::new(53, 31);
+        let neighbor = IVec2::new(54, 31);
+        for p in [pos, neighbor] {
+            game.driver.session.world.set_tile(p, ore);
+        }
+        app.input.desktop.cursor_screen = game
+            .driver
+            .camera
+            .world_to_screen(Vec2::new(53.5 * 16., 31.5 * 16.));
+        app.input.desktop.primary_just_pressed = true;
+        game.advance(FIXED_DT, &mut app.input);
+        assert_eq!(game.driver.session.world.get(pos).unwrap().active, None);
+        assert_eq!(
+            game.driver.session.world.get(neighbor).unwrap().active,
+            None
+        );
+
+        let session = &mut game.driver.session;
+        let mut npc = Npc::new(
+            vanilla_template(NpcId::new(4).unwrap()),
+            player_center(session),
+        );
+        npc.life = 1;
+        npc.defense = 0;
+        npc.width = 16.;
+        npc.height = 16.;
+        session.npcs.spawn(npc).unwrap();
+        session.player.inventory.select_hotbar(2);
+        app.input.desktop.secondary_just_pressed = true;
+        game.advance(3. * FIXED_DT, &mut app.input);
+        assert_eq!(
+            game.ui
+                .chat
+                .messages
+                .iter()
+                .filter(|l| l.text.contains("blessing dropped"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn wasm_observes_each_catch_up_tick_and_none_while_paused() {
+        use tr_mod::wasm_vm::{
+            CodeBuilder,
+            ValType::{I32, I64},
+            WasmBuilder,
+        };
+        let dir = Scratch::new("mod-ticks");
+        let mut app = dir.app();
+        let path = app.game.saves.mods_dir().join("counter");
+        fs::create_dir(&path).unwrap();
+        let mut wasm = WasmBuilder::new();
+        let get_tick = wasm.add_type([], [I64]);
+        let tick = wasm.add_import_func("tr_mod", "tr_world_tick", get_tick);
+        let give_item = wasm.add_type([I32, I32], []);
+        let give = wasm.add_import_func("tr_mod", "tr_give_item", give_item);
+        let hook = wasm.add_type([], []);
+        wasm.add_func(
+            hook,
+            [],
+            CodeBuilder::new()
+                .i32_const(75)
+                .call(tick)
+                .i32_wrap_i64()
+                .call(give),
+            "on_tick",
+        );
+        fs::write(
+            path.join("mod.json"),
+            r#"{"id":"counter","wasm_entry":"counter.wasm"}"#,
+        )
+        .unwrap();
+        fs::write(path.join("counter.wasm"), wasm.finish()).unwrap();
+        app.handle_ui_requests(PlayRequest::ReloadMods).unwrap();
+        let game = &mut app.game;
+        assert_eq!(game.ui.workshop.wasm_active, 3);
+        game.advance(3. * FIXED_DT, &mut app.input);
+        assert_eq!(game.driver.session.tick, 0);
+        game.ui.set_screen(AppScreen::InGame);
+        game.driver.paused = false;
+        game.advance(3.5 * FIXED_DT, &mut app.input);
+        let stars = tr_core::ItemId::new(75).unwrap();
+        assert_eq!(
+            game.driver.session.player.inventory.count_item(stars),
+            1 + 2 + 3
+        );
+        game.advance(0.5 * FIXED_DT, &mut app.input);
+        assert_eq!(game.driver.session.player.inventory.count_item(stars), 10);
+    }
+
+    #[test]
     fn send_chat_text_focus_hotkeys_and_audio_gains() {
         use KeyCode::*;
         let dir = Scratch::new("chat");
         let mut app = dir.app();
+        let welcome = app.game.ui.chat.messages.len();
         app.handle_ui_requests(PlayRequest::SendChat("hello".into()))
             .unwrap();
-        assert_eq!(app.game.ui.chat.messages[0].text, "hello");
+        assert_eq!(app.game.ui.chat.messages[welcome].text, "hello");
         app.handle_ui_requests(PlayRequest::ApplyAudioVolumes {
             master: 0.8,
             music: 0.25,
@@ -2260,7 +2830,7 @@ mod tests {
             game,
         );
         input.keyboard(PhysicalKey::Code(Enter), Some("\r"), true, false, game);
-        assert_eq!(game.ui.chat.messages[1].text, "m星");
+        assert_eq!(game.ui.chat.messages[welcome + 1].text, "m星");
         assert!(!game.ui.chat.open);
         assert_ne!(game.driver.ui.map.mode, MapMode::Fullscreen);
         input.key(KeyM, true, game);
@@ -2523,6 +3093,7 @@ mod tests {
                 ..
             }
         ));
+        let welcome = app.game.ui.chat.messages.len();
         app.handle_ui_requests(PlayRequest::SendChat("Hi".into()))
             .unwrap();
         let connection = app.connection.as_ref().unwrap();
@@ -2619,7 +3190,7 @@ mod tests {
                 .tile_edits_applied,
             1
         );
-        let chat = &app.game.ui.chat.messages;
+        let chat = &app.game.ui.chat.messages[welcome..];
         assert_eq!(chat.len(), 3);
         assert_eq!(chat[0].text, "Hi");
         assert_eq!(chat[1].text, "Welcome");

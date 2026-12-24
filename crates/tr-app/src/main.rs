@@ -26,6 +26,7 @@ tr-app play-demo --content-dir <Content> --world <wld> --out <png> [--catalog <t
 tr-app ui-demo --content-dir <Content> --world <wld> --catalog <trcat> --recipes <trrec> --out <png> [--mobile] [--width 1280] [--height 720] [--zoom 2.0]
 tr-app menu-demo --content-dir <Content> --world <wld> --out <png> [--mode title|shop|chest] [--width 1280] [--height 720]
 tr-app screen-audit --content <Content> --world <wld> --out-dir <dir> [--catalog <trcat>] [--recipes <trrec>]
+tr-app mod-verify [--world <wld>] [--catalog <trcat>] [--recipes <trrec>]
 tr-app test-audio --content-dir <Content> --out <wav> [--sfx <rel_xnb>] [--music-index <idx>] [--seconds 2.0]";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -47,6 +48,11 @@ enum MenuMode {
 
 enum Source {
     Save(PathBuf),
+    ModVerify {
+        world: Option<PathBuf>,
+        catalog: Option<PathBuf>,
+        recipes: Option<PathBuf>,
+    },
     Demo {
         world: PathBuf,
         catalog: Option<PathBuf>,
@@ -318,7 +324,7 @@ impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let command = args.next().ok_or(USAGE)?;
         let mut demo = match command.to_str() {
-            Some("render-world" | "live-render") => None,
+            Some("render-world" | "live-render" | "mod-verify") => None,
             Some("play-demo") => Some(Demo::Play { ticks: 30 }),
             Some("menu-demo") => Some(Demo::Menu(MenuMode::Title)),
             Some("ui-demo") => Some(Demo::Ui { mobile: false }),
@@ -326,6 +332,7 @@ impl Options {
             _ => return Err(USAGE.into()),
         };
         let live = command == "live-render";
+        let verify = command == "mod-verify";
         let audit = matches!(demo, Some(Demo::Audit));
         let (content_flag, out_flag) = if audit {
             ("--content", "--out-dir")
@@ -336,7 +343,9 @@ impl Options {
         let mut host = None;
         let mut config = LiveClientConfig::default();
         let mut timeout_ms = 15000u64;
-        let (mut content, mut world, mut out) = (None, None, None);
+        let mut world = None;
+        let mut content = verify.then(PathBuf::new);
+        let mut out = verify.then(PathBuf::new);
         let (mut width, mut height, mut zoom) = (1280, 720, 2.0f32);
         let (mut x, mut y) = (None, None);
         while let Some(key) = args.next() {
@@ -352,10 +361,11 @@ impl Options {
                 .ok_or_else(|| format!("missing value for {key}"))?;
             let invalid = |_| format!("invalid value for {key}");
             match key {
-                _ if key == content_flag => content = Some(value.into()),
                 "--world" if !live => world = Some(PathBuf::from(value)),
-                "--catalog" if demo.is_some() => catalog = Some(value.into()),
-                "--recipes" if demo.is_some() => recipes = Some(value.into()),
+                "--catalog" if verify || demo.is_some() => catalog = Some(value.into()),
+                "--recipes" if verify || demo.is_some() => recipes = Some(value.into()),
+                _ if verify => return Err(format!("unknown option {key}")),
+                _ if key == content_flag => content = Some(value.into()),
                 "--mode" if matches!(demo, Some(Demo::Menu(_))) => {
                     demo = Some(Demo::Menu(match value.to_str() {
                         Some("title") => MenuMode::Title,
@@ -401,7 +411,13 @@ impl Options {
         }
         Ok(Self {
             content: content.ok_or_else(|| format!("missing {content_flag}"))?,
-            source: if live {
+            source: if verify {
+                Source::ModVerify {
+                    world,
+                    catalog,
+                    recipes,
+                }
+            } else if live {
                 if timeout_ms == 0 {
                     return Err("timeout must be positive".into());
                 }
@@ -439,6 +455,11 @@ impl Options {
     fn run(self) -> AppResult<()> {
         let start = Instant::now();
         let (snapshot, live) = match self.source {
+            Source::ModVerify {
+                world,
+                catalog,
+                recipes,
+            } => return mod_verify::run(world.as_deref(), catalog.as_deref(), recipes.as_deref()),
             Source::Demo {
                 ref world,
                 ref catalog,
@@ -520,7 +541,7 @@ mod demo {
     use tr_sim::session::{GameSession, SessionInput};
     use tr_sim::tiles::Slope;
 
-    fn load_catalog(path: &Path) -> AppResult<GameCatalog> {
+    pub(super) fn load_catalog(path: &Path) -> AppResult<GameCatalog> {
         let catalog = GameCatalog::from_bytes(&fs::read(path)?)?;
         let counts = [
             catalog.tiles.len(),
@@ -836,6 +857,18 @@ mod demo {
         }
     }
 
+    pub(super) fn load_recipes(session: &mut GameSession, path: &Path) -> AppResult<()> {
+        let book = VanillaRecipeBook::decode_binary(&fs::read(path)?)?;
+        session.load_vanilla_recipe_book(&book);
+        let recipes = session.recipes.len();
+        let groups = session.recipes.groups().len();
+        if recipes == 0 || recipes != book.recipes().len() || groups != book.groups().len() {
+            return Err("incomplete recipe registry".into());
+        }
+        println!("Loaded {recipes} recipes in {groups} groups");
+        Ok(())
+    }
+
     pub(super) fn run(
         opts: &Options,
         world: &Path,
@@ -848,14 +881,7 @@ mod demo {
         let mut session = world_to_session(&world, catalog)?;
         let mut header = world.header;
         if let Some(path) = recipes {
-            let book = VanillaRecipeBook::decode_binary(&fs::read(path)?)?;
-            session.load_vanilla_recipe_book(&book);
-            let recipes = session.recipes.len();
-            let groups = session.recipes.groups().len();
-            if recipes == 0 || recipes != book.recipes().len() || groups != book.groups().len() {
-                return Err("incomplete recipe registry".into());
-            }
-            println!("Loaded {recipes} recipes in {groups} groups");
+            load_recipes(&mut session, path)?;
         }
         let ticks = match mode {
             Demo::Audit => return audit::run(opts, session, header),
@@ -947,6 +973,333 @@ mod demo {
             opts.out.display()
         );
         Ok(())
+    }
+}
+
+mod mod_verify {
+    use super::*;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tr_app::{mod_bridge::ActiveModHost, save_bridge::world_to_session};
+    use tr_core::{BuffId, ItemId, TileId};
+    use tr_mod::{
+        builtin_mods::{STARLIGHT_MOD_ID, VEINMINER_MOD_ID},
+        loader::ModSource,
+    };
+    use tr_sim::session::GameSession;
+
+    pub(super) fn load_mods() -> AppResult<ActiveModHost> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("tr-mods-{}-{nonce}", std::process::id()));
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(&root)?;
+        let mods_dir = root.join("Mods");
+        let mods = ActiveModHost::load_from_dir(&mods_dir);
+        // Discovery also has in-memory fallbacks. Require both installed archives.
+        let installed = [STARLIGHT_MOD_ID, VEINMINER_MOD_ID].iter().all(|&id| {
+            let path = mods_dir.join(format!("{id}.trmod"));
+            path.is_file()
+                && mods.manager.mods.iter().any(|m| {
+                    m.package.manifest.id == id
+                        && matches!(&m.package.source, ModSource::Archive(p) if *p == path)
+                })
+        });
+        // Packages and the VM are now in memory. Neither caller persists settings.
+        fs::remove_dir_all(root)?;
+        let report = mods.report();
+        if !installed
+            || !report.errors.is_empty()
+            || (
+                report.mods_discovered,
+                report.mods_enabled,
+                report.wasm_active,
+            ) != (2, 2, 2)
+        {
+            return Err(format!("mod archive discovery failed: {report:?}").into());
+        }
+        Ok(mods)
+    }
+
+    // Release 329 fills the entire bounded ItemId range. In this disposable
+    // session only, reuse slots whose definitions match air apart from the ID.
+    fn reserve_test_slots(session: &mut GameSession) -> AppResult<()> {
+        let catalog = session.catalog.as_mut().ok_or("missing session catalog")?;
+        let air = *catalog.item(ItemId::MIN).ok_or("missing air definition")?;
+        let mut used = std::collections::BTreeSet::from([ItemId::MIN]);
+        used.extend(
+            session
+                .player
+                .inventory
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| s.item_id),
+        );
+        for chest in &session.chests {
+            used.extend(chest.items.iter().flatten().map(|s| s.item_id));
+        }
+        used.extend(catalog.tiles.iter().filter_map(|t| t.drop_item));
+        used.extend(catalog.walls.iter().filter_map(|w| w.drop_item));
+        for recipe in session.recipes.recipes() {
+            used.insert(recipe.output_item);
+            used.extend(recipe.ingredients.iter().map(|i| i.item_id));
+        }
+        for group in session.recipes.groups() {
+            used.extend(&group.accepted_items);
+        }
+        let slots: Vec<_> = catalog
+            .items
+            .iter()
+            .filter(|item| {
+                !used.contains(&item.id)
+                    && **item == tr_sim::catalog::ItemDef { id: item.id, ..air }
+            })
+            .map(|item| item.id)
+            .take(5)
+            .collect();
+        if slots.len() != 5 {
+            return Err(
+                "full catalog has fewer than five unreferenced air-equivalent slots".into(),
+            );
+        }
+        println!(
+            "INFO full catalog: reusing air-equivalent IDs {slots:?} in verification session only"
+        );
+        catalog.items.retain(|item| !slots.contains(&item.id));
+        Ok(())
+    }
+
+    fn inject(mods: &ActiveModHost, session: &mut GameSession) -> AppResult<(ItemId, ItemId)> {
+        let before = session.recipes.len();
+        let mut added = mods.apply_to_session(session);
+        if added == (0, 0, 0)
+            && session
+                .catalog()
+                .is_some_and(|c| c.items.len() == tr_core::ITEM_COUNT)
+            && mods
+                .report()
+                .errors
+                .iter()
+                .any(|e| e.contains("no available item ID"))
+        {
+            reserve_test_slots(session)?;
+            added = mods.apply_to_session(session);
+        }
+        let report = mods.report();
+        if !report.errors.is_empty() || added != (5, 3, 0) {
+            return Err(format!("mod injection failed: {report:?}").into());
+        }
+        let catalog = session.catalog().ok_or("missing session catalog")?;
+        let resolve = |key: &str| {
+            mods.manager
+                .registry
+                .item_id(STARLIGHT_MOD_ID, key)
+                .and_then(|raw| mods.item_id(raw))
+                .filter(|&id| catalog.item(id).is_some())
+                .ok_or_else(|| format!("missing catalog item {key}"))
+        };
+        let sword = resolve("starlight_greatsword")?;
+        let elixir = resolve("starlight_elixir")?;
+        resolve("astral_longbow")?;
+        resolve("celestial_boots")?;
+        let outputs = [sword, resolve("nebula_pickaxe")?, elixir];
+        if !session
+            .recipes
+            .recipes()
+            .iter()
+            .skip(before)
+            .map(|r| r.output_item)
+            .eq(outputs)
+        {
+            return Err("incorrect Starlight recipe outputs".into());
+        }
+        Ok((sword, elixir))
+    }
+
+    fn verify_mining(mods: &mut ActiveModHost, session: &mut GameSession) -> AppResult<()> {
+        let copper = TileId::new(7)?;
+        let dirt = TileId::new(0)?;
+        let center = IVec2::new(2, 2);
+        let patch = (1..=3).flat_map(|x| (1..=3).map(move |y| IVec2::new(x, y)));
+        let on_cross = |p: IVec2| p.x == center.x || p.y == center.y;
+        for p in patch.clone() {
+            session
+                .world
+                .set_tile(p, if on_cross(p) { copper } else { dirt });
+        }
+        if !session.world.clear_tile(center) {
+            return Err("could not mine test tile".into());
+        }
+        mods.on_tile_mined(copper.get(), center.x, center.y, session, &mut Vec::new());
+        for p in patch {
+            let cell = session.world.get(p).ok_or("mining patch outside world")?;
+            if cell.active != (!on_cross(p)).then_some(dirt) {
+                return Err(format!("VeinMiner left {:?} at {p:?}", cell.active).into());
+            }
+        }
+        // A second pass puts dirt in reach to rule out unconditional clearing.
+        let adjacent = IVec2::new(1, 2);
+        session.world.set_tile(adjacent, dirt);
+        mods.on_tile_mined(copper.get(), center.x, center.y, session, &mut Vec::new());
+        if session.world.get(adjacent).and_then(|c| c.active) != Some(dirt) {
+            return Err("VeinMiner cleared adjacent dirt".into());
+        }
+        Ok(())
+    }
+
+    fn verify(
+        world: Option<&Path>,
+        catalog: Option<&Path>,
+        recipes: Option<&Path>,
+        mut pass: impl FnMut(&str),
+    ) -> AppResult<()> {
+        let mut mods = load_mods()?;
+        pass("discovery archives=starlight-arsenal.trmod,qol-veinminer.trmod wasm_active=2");
+
+        let catalog = catalog
+            .map(demo::load_catalog)
+            .transpose()?
+            .unwrap_or_else(GameCatalog::starter_vanilla);
+        let items = catalog.items.len();
+        let mut session = if let Some(path) = world {
+            let world = World::decode(&fs::read(path)?)?;
+            world_to_session(&world, Some(catalog))?
+        } else {
+            GameSession::from_tiles(WorldTiles::new(64, 64), IVec2::new(12, 12), 16, 32, 56)
+                .with_catalog(catalog)
+        };
+        if let Some(path) = recipes {
+            demo::load_recipes(&mut session, path)?;
+            if session.recipes.len() != 3603 {
+                return Err(format!("expected 3603 recipes, got {}", session.recipes.len()).into());
+            }
+        }
+        let recipes = session.recipes.len();
+        let (sword, elixir) = inject(&mods, &mut session)?;
+        pass(&format!(
+            "injection base_items={items} base_recipes={recipes} items_injected=5 recipes_injected=3"
+        ));
+
+        let mut chat = Vec::new();
+        mods.on_world_load(&mut session, &mut chat);
+        for name in ["Starlight Arsenal", "QoL VeinMiner"] {
+            let welcome = format!("{name} v1.0.0 active (Native Wasm)!");
+            if !chat.iter().any(|(text, _)| text.starts_with(&welcome)) {
+                return Err(format!("missing {name} welcome in {chat:?}").into());
+            }
+        }
+        pass("on_world_load welcome=starlight-arsenal,qol-veinminer");
+
+        chat.clear();
+        if !mods.try_chat_command("/starlight", &mut session, &mut chat)
+            || session.player.inventory.count_item(sword) != 1
+            || session.player.inventory.count_item(elixir) != 5
+            || session.player.buffs.remaining_ticks(BuffId::new(5)?) != Some(18_000)
+        {
+            return Err("/starlight did not grant the expected gear and Ironskin".into());
+        }
+        pass("/starlight greatsword=1 elixirs=5 ironskin_ticks=18000");
+
+        let pos = Vec2::new(2. * TILE_SIZE_PX, 2. * TILE_SIZE_PX);
+        mods.on_player_use_item(sword.get(), pos.x, pos.y, &mut session, &mut chat);
+        if session.projectiles.active_count() != 2
+            || session
+                .projectiles
+                .iter()
+                .filter(|p| p.active)
+                .any(|p| p.proj_id.get() != 12 || p.position != pos)
+        {
+            return Err("Starlight Greatsword did not fire two stars".into());
+        }
+        pass("on_player_use_item projectile_id=12 active_stars=2");
+
+        verify_mining(&mut mods, &mut session)?;
+        pass("on_tile_mined copper_cleared=4 dirt_preserved=true");
+
+        chat.clear();
+        mods.on_npc_killed(4, pos.x, pos.y, &mut session, &mut chat);
+        if !session.dropped_items.items.iter().any(|drop| {
+            drop.active
+                && drop.position == pos
+                && drop.stack.item_id == elixir
+                && drop.stack.stack == 2
+        }) || !chat
+            .iter()
+            .any(|(text, _)| text == "Starlight blessing dropped from boss!")
+        {
+            return Err(format!("missing Eye of Cthulhu bonus drop or chat: {chat:?}").into());
+        }
+        pass("on_npc_killed npc_id=4 elixirs=2 chat=true");
+
+        chat.clear();
+        let handled = mods.try_chat_command("/mods", &mut session, &mut chat);
+        let report = mods.report();
+        if !handled
+            || report.wasm_active != 2
+            || !report.errors.is_empty()
+            || !chat.iter().any(|(text, _)| {
+                text == "Native Wasm Mod Engine: 2 active mods (starlight-arsenal, qol-veinminer)"
+            })
+        {
+            return Err(format!("incorrect /mods status: {chat:?} {report:?}").into());
+        }
+        pass("/mods runtime=native_wasm active=2");
+        Ok(())
+    }
+
+    pub(super) fn run(
+        world: Option<&Path>,
+        catalog: Option<&Path>,
+        recipes: Option<&Path>,
+    ) -> AppResult<()> {
+        let mut passed = 0;
+        let result = verify(world, catalog, recipes, |details| {
+            println!("PASS {details}");
+            passed += 1;
+        });
+        println!(
+            "SUMMARY passed={passed} failed={}",
+            u8::from(result.is_err())
+        );
+        result
+    }
+
+    #[test]
+    fn full_catalog_reuses_only_unreferenced_air_equivalents() {
+        use tr_sim::{catalog::ItemDef, inventory::ItemStack, session::ChestData};
+
+        let mut catalog = GameCatalog::starter_vanilla();
+        let template = catalog.items[0];
+        catalog.items = (0..tr_core::ITEM_COUNT)
+            .map(|index| ItemDef {
+                id: ItemId::from_index(index).unwrap(),
+                damage: if index == 0 || (500..=505).contains(&index) {
+                    0
+                } else {
+                    1
+                },
+                ..template
+            })
+            .collect();
+        let mut session =
+            GameSession::from_tiles(WorldTiles::new(64, 64), IVec2::new(12, 12), 16, 32, 56)
+                .with_catalog(catalog.clone());
+        let mut chest = ChestData::new(IVec2::new(4, 4), "reserved");
+        chest.items[0] = Some(ItemStack::new(ItemId::new(500).unwrap(), 1, 1));
+        session.chests.push(chest);
+
+        inject(&load_mods().unwrap(), &mut session).unwrap();
+        let after = session.catalog().unwrap();
+        assert_eq!(after.items.len(), tr_core::ITEM_COUNT);
+        let changed: Vec<_> = catalog
+            .items
+            .iter()
+            .filter(|item| after.item(item.id) != Some(*item))
+            .map(|item| item.id.get())
+            .collect();
+        assert_eq!(changed, [501, 502, 503, 504, 505]);
     }
 }
 
@@ -1633,7 +1986,7 @@ mod audit {
         let center = player_center(&session);
         let mut screens = Screens::samples(&session)?;
         let menu_camera = Camera2D::new(center - Vec2::new(0., 115.), 2., DESKTOP);
-        let backdrop = render_world(&session.world, &header, menu_camera, &mut cache)?;
+        let mut backdrop = render_world(&session.world, &header, menu_camera, &mut cache)?;
         screens.menus(dir, &backdrop, &mut cache)?;
 
         let mut ui = PlayUi::new(&session);
@@ -1668,7 +2021,12 @@ mod audit {
             "15_journey_powers.png",
             &screens.paint(&background, &mut cache),
         )?;
-        cavern(dir, &mut driver.session, &header, &mut cache)
+        cavern(dir, &mut driver.session, &header, &mut cache)?;
+
+        ui.set_screen(AppScreen::Workshop);
+        ui.sync_mods(&mod_verify::load_mods()?);
+        ui.render(&mut backdrop, &mut cache, &driver)?;
+        save(dir, "19_mods_workshop.png", &backdrop)
     }
 }
 
@@ -2166,6 +2524,63 @@ mod tests {
         let args =
             format!("render-world --world demo.wld --content-dir Content --out demo.png {flags}");
         Options::parse(args.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn mod_verify_accepts_independent_fixture_paths() {
+        let parse_cmd = |cmd: &str| Options::parse(cmd.split_whitespace().map(OsString::from));
+        for command in [
+            "mod-verify",
+            "mod-verify --world sample.wld",
+            "mod-verify --catalog catalog.trcat",
+            "mod-verify --recipes recipes.trrec",
+            "mod-verify --world sample.wld --catalog catalog.trcat --recipes recipes.trrec",
+        ] {
+            let Source::ModVerify {
+                world,
+                catalog,
+                recipes,
+            } = parse_cmd(command).unwrap().source
+            else {
+                panic!("expected mod verification");
+            };
+            assert_eq!(
+                world,
+                command
+                    .contains("--world")
+                    .then(|| PathBuf::from("sample.wld"))
+            );
+            assert_eq!(
+                catalog,
+                command
+                    .contains("--catalog")
+                    .then(|| PathBuf::from("catalog.trcat"))
+            );
+            assert_eq!(
+                recipes,
+                command
+                    .contains("--recipes")
+                    .then(|| PathBuf::from("recipes.trrec"))
+            );
+        }
+        for bad in [
+            "--world",
+            "--catalog",
+            "--recipes",
+            "--out shot.png",
+            "--width 42",
+            "--content-dir Content",
+        ] {
+            assert!(parse_cmd(&format!("mod-verify {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mod_verify_runs_without_game_data() {
+        Options::parse([OsString::from("mod-verify")].into_iter())
+            .unwrap()
+            .run()
+            .unwrap();
     }
 
     #[test]

@@ -29,6 +29,23 @@ pub struct ScreenRenderContext<'a> {
     pub tick: u64,
 }
 
+/// Live details are separate from the public preview context and hit geometry.
+#[derive(Default)]
+pub(crate) struct WorkshopView {
+    pub rows: Vec<ModRow>,
+    pub wasm_active: usize,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+pub(crate) struct ModRow {
+    pub author: String,
+    pub description: String,
+    pub contents: String,
+}
+
+pub(crate) const MOD_ROWS: usize = 4;
+
 /// Sliders return a normalized position, including both endpoints. Save and
 /// pack indices address the underlying lists, even after scrolling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,6 +124,11 @@ pub enum ScreenHit {
     JourneyClose,
     WorkshopTab(WorkshopTab),
     WorkshopTogglePack(usize),
+    WorkshopMovePack {
+        index: usize,
+        delta: i32,
+    },
+    WorkshopReload,
     ContentOnboardingContinue,
 }
 
@@ -175,12 +197,21 @@ pub fn hit_test_screen(
         return None;
     }
     let mut ui = Ui::new(width, height, point);
-    ui.screen(ctx);
+    ui.screen(ctx, None);
     ui.hit
 }
 
 pub fn render_screen(dst: &mut RgbaImage, cache: &mut TextureCache, ctx: &ScreenRenderContext<'_>) {
-    Ui::painter(dst, cache, ctx.pointer).screen(ctx);
+    render_screen_with_mods(dst, cache, ctx, None);
+}
+
+pub(crate) fn render_screen_with_mods(
+    dst: &mut RgbaImage,
+    cache: &mut TextureCache,
+    ctx: &ScreenRenderContext<'_>,
+    mods: Option<&WorkshopView>,
+) {
+    Ui::painter(dst, cache, ctx.pointer).screen(ctx, mods);
 }
 
 pub fn render_bestiary_panel(
@@ -500,7 +531,7 @@ impl<'a> Ui<'a> {
         self.panel(a.band(y, height), ACTIVE, PALE);
     }
 
-    fn screen(&mut self, ctx: &ScreenRenderContext<'_>) {
+    fn screen(&mut self, ctx: &ScreenRenderContext<'_>, mods: Option<&WorkshopView>) {
         use AppScreen::*;
         let m = ctx.menu;
         if ctx.bestiary.open {
@@ -536,7 +567,7 @@ impl<'a> Ui<'a> {
             WorldGenProgress => self.generation(m, ctx.tick),
             MultiplayerMenu | MultiplayerConnect => self.multiplayer(m),
             Settings => self.settings(m, ctx.settings),
-            Workshop => self.workshop(m),
+            Workshop => self.workshop(m, mods),
             ContentOnboarding => self.onboarding(m),
             Credits => self.credits(m),
             Pause => {
@@ -1759,42 +1790,108 @@ impl<'a> Ui<'a> {
         self.small(b.band(108, 32), &caption, GOLD);
     }
 
-    fn workshop(&mut self, m: &MenuController) {
-        let a = self.frame("Workshop", 810);
+    fn workshop(&mut self, m: &MenuController, mods: Option<&WorkshopView>) {
+        let a = self.frame("Workshop / Native Mods", 1120);
         for (i, (tab, name)) in [
             (WorkshopTab::ResourcePacks, "Resource Packs"),
-            (WorkshopTab::ModPacks, "Mod Packs"),
+            (WorkshopTab::ModPacks, "Native Mods"),
         ]
         .into_iter()
         .enumerate()
         {
             self.button(
-                a.band(0, 56).col(i, 2, 10),
+                a.sub(0, 0, 535, 50).col(i, 2, 10),
                 Hit::WorkshopTab(tab),
                 name,
                 m.workshop.tab == tab,
             );
         }
+        let badge = a.sub(550, 0, 530, 50);
+        self.panel(badge, DARK, EDGE);
+        self.label(badge.sub(6, 0, 365, 50), "Native Wasm Mod Engine", WHITE);
+        let active = mods.map_or(0, |v| v.wasm_active);
+        self.small(
+            badge.sub(376, 0, 146, 50),
+            &format!("{active} active"),
+            if active > 0 { GREEN } else { PALE },
+        );
         let packs = m.workshop.packs();
-        let first = m
-            .selection
-            .saturating_sub(8)
-            .min(packs.len().saturating_sub(7));
-        self.scroll(a.sub(a.w - 16, 72, 16, 436), first, 7, packs.len());
-        if packs.is_empty() {
-            self.label(a, "No packs installed", PALE);
-        }
-        for (i, pack) in packs.iter().enumerate().skip(first).take(7) {
-            let b = a.sub(0, 72 + 63 * (i - first) as i32, a.w - 25, 57);
-            let color = self.control(b, Hit::WorkshopTogglePack(i), pack.enabled);
-            self.label(b.sub(10, 0, b.w - 190, b.h), &pack.name, color);
-            self.label(
-                b.sub(b.w - 172, 0, 163, b.h),
-                if pack.enabled { "Enabled" } else { "Disabled" },
+        if m.workshop.tab == WorkshopTab::ResourcePacks {
+            let first = m
+                .selection
+                .saturating_sub(8)
+                .min(packs.len().saturating_sub(7));
+            self.scroll(a.sub(a.w - 16, 72, 16, 436), first, 7, packs.len());
+            if packs.is_empty() {
+                self.label(a, "No resource packs installed", PALE);
+            }
+            for (i, pack) in packs.iter().enumerate().skip(first).take(7) {
+                let b = a.sub(0, 72 + 63 * (i - first) as i32, a.w - 25, 57);
+                let color = self.control(b, Hit::WorkshopTogglePack(i), pack.enabled);
+                self.label(b.sub(10, 0, b.w - 190, b.h), &pack.name, color);
+                self.label(
+                    b.sub(b.w - 172, 0, 163, b.h),
+                    if pack.enabled { "Enabled" } else { "Disabled" },
+                    PALE,
+                );
+            }
+        } else {
+            self.small(
+                a.sub(0, 53, 535, 45),
+                "Place .trmod files or mod folders in Mods/",
                 PALE,
             );
+            let message = a.sub(550, 53, 530, 45);
+            if let Some(error) = mods.and_then(|v| v.error.as_deref()) {
+                self.small(message, error, Color::rgb(255, 165, 145));
+            } else if let Some(view) = mods.filter(|v| !v.status.is_empty()) {
+                self.small(message, &view.status, GREEN);
+            } else {
+                self.small(message, "Load order runs from top to bottom", PALE);
+            }
+            if packs.is_empty() {
+                self.label(a, "No native mods installed", PALE);
+            }
+            let first = m
+                .selection
+                .saturating_sub(MOD_ROWS + 1)
+                .min(packs.len().saturating_sub(MOD_ROWS));
+            self.scroll(a.sub(1064, 104, 16, 406), first, MOD_ROWS, packs.len());
+            for (i, pack) in packs.iter().enumerate().skip(first).take(MOD_ROWS) {
+                let b = a.sub(0, 104 + 103 * (i - first) as i32, 1054, 97);
+                self.panel(b, DARK, if m.selection == i + 2 { GOLD } else { EDGE });
+                self.fill(b.sub(5, 6, 5, 85), if pack.enabled { GREEN } else { PALE });
+                self.label(
+                    b.sub(16, 4, 459, 34),
+                    &pack.name,
+                    if pack.enabled { GOLD } else { WHITE },
+                );
+                if let Some(row) = mods.and_then(|v| v.rows.get(i)) {
+                    self.small(b.sub(477, 4, 299, 34), &row.author, PALE);
+                    self.small(b.sub(16, 36, 760, 28), &row.description, WHITE);
+                    self.small(b.sub(16, 64, 760, 28), &row.contents, PALE);
+                }
+                self.button(
+                    b.sub(786, 17, 125, 63),
+                    Hit::WorkshopTogglePack(i),
+                    if pack.enabled { "Disable" } else { "Enable" },
+                    pack.enabled,
+                );
+                for (y, delta, label, allowed) in [
+                    (4, -1, "Move Up", i > 0),
+                    (50, 1, "Move Down", i + 1 < packs.len()),
+                ] {
+                    let button = b.sub(918, y, 130, 43);
+                    let color = if allowed {
+                        self.control(button, Hit::WorkshopMovePack { index: i, delta }, false)
+                    } else {
+                        Color::rgb(124, 139, 180)
+                    };
+                    self.small(button.inset(3), label, color);
+                }
+            }
         }
-        self.footer(&[("Back", Hit::Back)]);
+        self.footer(&[("Back", Hit::Back), ("Reload Mods", Hit::WorkshopReload)]);
     }
 
     fn credits(&mut self, m: &MenuController) {
