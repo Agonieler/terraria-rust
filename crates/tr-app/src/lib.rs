@@ -16,6 +16,8 @@ pub mod save_bridge;
 pub mod save_manager;
 pub mod texture_cache;
 pub mod ui_renderer;
+pub mod ui_screens;
+pub mod vfx_renderer;
 pub mod world_bridge;
 
 /// Boundary types shared by the desktop and mobile adapters.
