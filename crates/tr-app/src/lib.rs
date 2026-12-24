@@ -4,6 +4,7 @@ pub mod audio;
 #[cfg(feature = "gpu")]
 pub mod audio_output;
 pub mod entity_renderer;
+pub mod font_renderer;
 pub mod game_driver;
 pub mod gpu_scene;
 #[cfg(feature = "gpu")]

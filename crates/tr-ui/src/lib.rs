@@ -1,11 +1,15 @@
 //! Presentation state and input translation. The app supplies view data and
 //! routes UI commands to the simulation. No platform or GPU dependencies.
 
+pub mod achievements_ui;
+pub mod bestiary_ui;
 pub mod hud;
 pub mod inventory;
+pub mod journey_ui;
 pub mod map;
 pub mod menus;
 pub mod settings;
+pub mod tooltip;
 pub mod touch;
 
 pub use hud::{ActiveBuff, BossBar, DebugOverlay, HeartDisplay, HotbarSlot, HudModel, StarDisplay};
