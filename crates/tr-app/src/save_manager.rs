@@ -1,8 +1,8 @@
 //! Cross-platform Desktop and Android save manager for player/world profiles,
 //! atomic writes with `.bak` rotation, and `Content/` discovery/validation.
 //!
-//! All filesystem work lives here; codecs stay in `tr-format`. Paths are
-//! resolved from environment variables only, with no hard-coded machine paths.
+//! All filesystem work lives here; codecs stay in `tr-format`. Environment
+//! overrides take precedence over platform defaults.
 
 #![forbid(unsafe_code)]
 
@@ -78,6 +78,7 @@ pub struct ProfilePaths {
     pub root: PathBuf,
     pub players_dir: PathBuf,
     pub worlds_dir: PathBuf,
+    pub mods_dir: PathBuf,
     pub content_dir: Option<PathBuf>,
 }
 
@@ -157,7 +158,12 @@ impl SaveManager {
         &self.paths
     }
 
-    /// Ensure `Players/` and `Worlds/` exist.
+    /// Directory for installed mod packages and their enabled state.
+    pub fn mods_dir(&self) -> &Path {
+        &self.paths.mods_dir
+    }
+
+    /// Ensure `Players/`, `Worlds/` and `Mods/` exist.
     pub fn ensure_dirs(&self) -> io::Result<()> {
         self.paths.ensure_dirs()
     }
@@ -302,10 +308,12 @@ impl ProfilePaths {
         };
         let players_dir = root.join("Players");
         let worlds_dir = root.join("Worlds");
+        let mods_dir = root.join("Mods");
         Self {
             root,
             players_dir,
             worlds_dir,
+            mods_dir,
             content_dir,
         }
     }
@@ -313,13 +321,15 @@ impl ProfilePaths {
     /// Resolve the platform default save root.
     ///
     /// Precedence: `TERRARIA_RUST_HOME`, Android's
-    /// `ANDROID_EXTERNAL_FILES_DIR`, Linux `XDG_DATA_HOME`, Linux `HOME`,
+    /// `ANDROID_EXTERNAL_FILES_DIR`, Android app storage, Linux `XDG_DATA_HOME`, Linux `HOME`,
     /// then the current directory as a last resort.
     pub fn default_platform() -> Self {
         let root = if let Some(root) = env_path("TERRARIA_RUST_HOME") {
             root
         } else if let Some(android_files) = env_path("ANDROID_EXTERNAL_FILES_DIR") {
             android_files
+        } else if cfg!(target_os = "android") {
+            PathBuf::from("/sdcard/Android/data/org.terrariarust.app/files")
         } else if let Some(xdg) = env_path("XDG_DATA_HOME") {
             xdg.join("terraria-rust")
         } else if let Some(home) = env_path("HOME") {
@@ -334,11 +344,11 @@ impl ProfilePaths {
         Self::from_root(root)
     }
 
-    /// Create `Players/` and `Worlds/` if they do not already exist.
+    /// Create `Players/`, `Worlds/` and `Mods/` if they do not already exist.
     pub fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.players_dir)?;
         fs::create_dir_all(&self.worlds_dir)?;
-        Ok(())
+        fs::create_dir_all(&self.mods_dir)
     }
 
     /// Scan `Players/*.plr`, skipping corrupt files, and return sorted metadata.
@@ -1440,7 +1450,10 @@ mod tests {
         assert_eq!(paths.root, temp.path);
         assert_eq!(paths.players_dir, temp.path.join("Players"));
         assert_eq!(paths.worlds_dir, temp.path.join("Worlds"));
+        assert_eq!(paths.mods_dir, temp.path.join("Mods"));
+        assert_eq!(SaveManager::new(&temp.path).mods_dir(), paths.mods_dir);
         paths.ensure_dirs().unwrap();
+        assert!(paths.mods_dir.is_dir());
         assert!(paths.players_dir.is_dir());
         assert!(paths.worlds_dir.is_dir());
         assert!(paths.list_players().unwrap().is_empty());
