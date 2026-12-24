@@ -1,10 +1,13 @@
 //! Compile a snapshot into screen-space triangles for the atlas sprite pipeline.
 //!
-//! Keep one compiler per Content tree. The CPU renderers' layout helpers are
-//! private, so the sheet layouts below follow renderer and entity_renderer.
+//! Keep one compiler per Content tree. Entity layout is shared with the software backend.
 //! This module does not depend on a GPU, window, or graphics driver.
 
-use crate::entity_renderer::{EntityScene, NpcVisual, PlayerVisual, VanillaHudState};
+use crate::entity_renderer::{
+    EntityCanvas, EntityScene, EntityTexture, NpcVisual, Pose, VanillaHudState, draw_entities,
+    text_style, torch_color,
+};
+use crate::font_renderer::VanillaFont;
 use crate::texture_cache::TextureCache;
 use crate::world_bridge::{WALL_ILLUMINANT, WALL_INVISIBLE};
 use std::collections::HashMap;
@@ -16,7 +19,10 @@ use tr_render::atlas::{
 };
 use tr_render::{Camera2D, RenderLayer, SkyState, TILE_SIZE_PX, software::RgbaImage};
 use tr_sim::framing::{vanilla_tile_frame, vanilla_wall_frame};
-use tr_sim::lighting::{DefaultLightEmitter, LightConfig, LightEmitter, LightGrid, RgbLight};
+use tr_sim::lighting::{
+    DefaultLightEmitter, LAVA_LIGHT, LightConfig, LightEmitter, LightGrid, RgbLight, SHIMMER_LIGHT,
+};
+use tr_sim::particles::CombatText;
 use tr_sim::tiles::{LiquidKind, Slope, TileCell, WorldTiles, coating};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -29,11 +35,8 @@ enum Asset {
     Liquid(u16),
     Sun,
     Cloud(u16),
-    Npc(u16),
-    Item(u16),
-    Projectile(u16),
-    PlayerPart(u8, u8),
-    PlayerHair(u16),
+    Entity(EntityTexture),
+    Glyph(VanillaFont, char),
     Ui(String),
     Digit(char),
 }
@@ -49,11 +52,8 @@ impl Asset {
             Self::Liquid(id) => cache.liquid(id),
             Self::Sun => cache.sun(),
             Self::Cloud(id) => cache.cloud(id),
-            Self::Npc(id) => cache.npc(id),
-            Self::Item(id) => cache.item(id),
-            Self::Projectile(id) => cache.projectile(id),
-            Self::PlayerPart(skin, part) => cache.player_part(skin, part),
-            Self::PlayerHair(id) => cache.player_hair(id),
+            Self::Entity(asset) => asset.load(cache),
+            Self::Glyph(..) => unreachable!("glyphs are rasterized at atlas insertion"),
             Self::Ui(ref name) => cache.ui(name),
             Self::Digit(ch) => cache
                 .stack_digits()?
@@ -68,9 +68,9 @@ impl Asset {
             Self::Wall(id) => AtlasKey::Wall(id),
             Self::TreeTop(id) => AtlasKey::TreeTop(id),
             Self::TreeBranch(id) => AtlasKey::TreeBranch(id),
-            Self::Npc(id) => AtlasKey::Npc(id),
-            Self::Item(id) => AtlasKey::Item(id),
-            Self::Projectile(id) => AtlasKey::Projectile(id),
+            Self::Entity(EntityTexture::Npc(id)) => AtlasKey::Npc(id),
+            Self::Entity(EntityTexture::Item(id)) => AtlasKey::Item(id),
+            Self::Entity(EntityTexture::Projectile(id)) => AtlasKey::Projectile(id),
             _ => custom,
         }
     }
@@ -163,13 +163,25 @@ impl GpuSceneCompiler {
         if let Some(sheet) = self.textures.get(&key) {
             return Ok(*sheet);
         }
-        let image = match key.0.load(cache) {
-            Ok(image) => image,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.textures.insert(key, None);
-                return Ok(None);
+        let glyph;
+        let image = if let Asset::Glyph(font, ch) = key.0 {
+            let fonts = cache.font_cache();
+            let label = ch.to_string();
+            let (width, height) = fonts.measure_text(font, &label, 1.);
+            let mut bitmap =
+                RgbaImage::new(width.ceil().max(1.) as u32, height.ceil().max(1.) as u32);
+            fonts.draw_text(&mut bitmap, font, &label, 0., 0., 1., Color::WHITE);
+            glyph = bitmap;
+            &glyph
+        } else {
+            match key.0.load(cache) {
+                Ok(image) => image,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.textures.insert(key, None);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let source = match effect {
             Effect::Paint(_, src) => src,
@@ -290,7 +302,7 @@ impl GpuSceneCompiler {
             camera,
             layer: RenderLayer::Background,
         };
-        draw.world(world, header, sky)?;
+        draw.world(world, header, sky, entities)?;
         if let Some(scene) = entities {
             draw.entities(scene)?;
         }
@@ -365,7 +377,22 @@ impl Draw<'_> {
     }
 
     fn sprite(&mut self, sheet: Sheet, src: Rect, dest: Rect, style: Style) {
-        if !dest.intersects(self.camera.viewport) || src.is_empty() {
+        self.sprite_inner(sheet, src, dest, style, false)
+    }
+
+    fn sprite_inner(&mut self, sheet: Sheet, src: Rect, dest: Rect, style: Style, rotating: bool) {
+        let visible = if rotating {
+            let radius = (dest.width as f32).hypot(dest.height as f32) * 0.5;
+            let x = dest.x as f32 + dest.width as f32 * 0.5;
+            let y = dest.y as f32 + dest.height as f32 * 0.5;
+            x + radius > 0.
+                && y + radius > 0.
+                && x - radius < self.camera.viewport.width as f32
+                && y - radius < self.camera.viewport.height as f32
+        } else {
+            dest.intersects(self.camera.viewport)
+        };
+        if !visible || src.is_empty() {
             return;
         }
         for index in sheet.first..sheet.end {
@@ -570,13 +597,30 @@ struct WorldEmitter;
 
 impl LightEmitter for WorldEmitter {
     fn tile_light(&self, cell: &TileCell) -> RgbLight {
-        let light = DefaultLightEmitter.tile_light(cell);
-        let Some(id) = cell.active else { return light };
+        let light = match (cell.liquid_amount, cell.liquid_kind) {
+            (0, _) => RgbLight::BLACK,
+            (_, LiquidKind::Lava) => LAVA_LIGHT,
+            (_, LiquidKind::Shimmer) => SHIMMER_LIGHT,
+            _ => RgbLight::BLACK,
+        };
+        let Some(id) = cell.active.filter(|_| !cell.actuated) else {
+            return light;
+        };
         // Merge emissive tiles independently with liquid in the same cell.
         let rgb = match id.get() {
+            // Wiring moves furniture into its unlit frame bank.
+            4 if cell.frame_x < 66 => torch_color(cell.frame_y / 22),
+            17 => [0.83, 0.60, 0.50],
+            33 if cell.frame_x < 18 => [1., 0.95, 0.65],
+            34 if cell.frame_x < 54 => [1., 0.95, 0.80],
+            42 if cell.frame_x < 18 => [0.70, 0.65, 0.55],
+            49 | 93 if cell.frame_x < 18 => [0.95, 0.80, 0.58],
+            77 | 133 => [0.95, 0.48, 0.24],
+            129 => [0.08, 0.17, 0.42],
+            215 | 405 if cell.frame_y < 36 => [1., 0.72, 0.47],
             22 => [0.28, 0.13, 0.46],
             37 | 58 => [0.72, 0.27, 0.09],
-            70..=72 => [0.16, 0.36, 0.67],
+            70..=72 => [0., 0.405, 1.],
             204 => [0.53, 0.14, 0.12],
             211 => [0.20, 0.55, 0.15],
             _ => return light,
@@ -589,7 +633,7 @@ impl LightEmitter for WorldEmitter {
             && !cell.active.is_some_and(|id| {
                 matches!(
                     id.get(),
-                    3 | 5 | 19 | 20 | 24 | 27 | 28 | 32 | 51 | 52 | 61 | 62 | 71..=74
+                    3 | 5 | 17 | 19 | 20 | 24 | 27 | 28 | 32..=34 | 42 | 49 | 77 | 93 | 129 | 133 | 215 | 405 | 51 | 52 | 61 | 62 | 71..=74
                     | 82..=84 | 110 | 113 | 115 | 165 | 184..=187 | 201 | 205 | 227 | 233
                     | 314 | 323 | 583..=589 | 596 | 616 | 634
                 )
@@ -618,9 +662,17 @@ fn sunlight(sky: SkyState) -> RgbLight {
     }
 }
 
-fn lighting(world: &WorldTiles, bounds: Rect, sky: SkyState) -> LightGrid {
+fn lighting(
+    world: &WorldTiles,
+    bounds: Rect,
+    sky: SkyState,
+    sources: &[(IVec2, RgbLight)],
+) -> LightGrid {
     let origin = IVec2::new(bounds.x, bounds.y);
     let mut lights = LightGrid::new(origin, bounds.width, bounds.height);
+    for &(pos, color) in sources {
+        lights.add_dynamic_light(pos, color);
+    }
     let sunlight = sunlight(sky);
     // Seed direct sky from the top of each column, including the first
     // exposed surface. A roof outside the light window still casts a shadow.
@@ -686,6 +738,7 @@ struct LightInput {
     wall: bool,
     liquid: LiquidKind,
     wet: bool,
+    frame: [i16; 2],
 }
 
 #[derive(Default)]
@@ -693,10 +746,18 @@ struct LightWindow {
     key: Option<(Rect, i32, [u8; 3])>,
     inputs: Vec<LightInput>,
     corners: LightGrid,
+    sources: Vec<(IVec2, RgbLight)>,
+    preview: bool,
 }
 
 impl LightWindow {
-    fn update(&mut self, world: &WorldTiles, bounds: Rect, sky: SkyState) {
+    fn update(
+        &mut self,
+        world: &WorldTiles,
+        bounds: Rect,
+        sky: SkyState,
+        entities: Option<&EntityScene>,
+    ) {
         let surface = (sky.surface_y / TILE_SIZE_PX) as i32;
         let sky_visible = bounds.y < surface;
         let sun = if sky_visible {
@@ -722,6 +783,7 @@ impl LightWindow {
                     wall: cell.wall.is_some() && !cell.has_coating(WALL_INVISIBLE),
                     liquid: cell.liquid_kind,
                     wet: cell.liquid_amount != 0,
+                    frame: [cell.frame_x, cell.frame_y],
                 };
                 if let Some(old) = self.inputs.get_mut(index) {
                     if *old != input {
@@ -734,12 +796,37 @@ impl LightWindow {
                 index += 1;
             }
         }
+        let mut n = 0;
+        if let Some(scene) = entities {
+            scene.emit_lights(|at, rgb| {
+                let pos = crate::game_driver::world_to_tile(at);
+                if !bounds.contains(pos) {
+                    return;
+                }
+                let seed = (pos, RgbLight::new(rgb));
+                if let Some(old) = self.sources.get_mut(n) {
+                    if *old != seed {
+                        *old = seed;
+                        changed = true;
+                    }
+                } else {
+                    self.sources.push(seed);
+                    changed = true;
+                }
+                n += 1;
+            });
+        }
+        changed |= self.sources.len() != n || self.preview != entities.is_none();
+        self.sources.truncate(n);
+        self.preview = entities.is_none();
         if !changed {
             return;
         }
         self.key = Some(key);
-        let mut grid = lighting(world, bounds, sky);
-        expose_preview(world, &mut grid);
+        let mut grid = lighting(world, bounds, sky, &self.sources);
+        if self.preview {
+            expose_preview(world, &mut grid);
+        }
         // Compute each shared vertex once, including the outer border.
         let stride = bounds.width + 1;
         self.corners.origin = grid.origin;
@@ -763,6 +850,14 @@ impl LightWindow {
                 self.corners.values.push(RgbLight::new(rgb));
             }
         }
+    }
+
+    fn entity(&self, center: Vec2, base: [f32; 3]) -> [f32; 3] {
+        let pos = crate::game_driver::world_to_tile(center);
+        self.corners
+            .sample(pos)
+            .max_merge(RgbLight::new(base))
+            .channels()
     }
 
     fn at(&self, pos: IVec2, fullbright: bool) -> Corners {
@@ -889,7 +984,13 @@ impl DepthLayers {
 }
 
 impl Draw<'_> {
-    fn world(&mut self, world: &WorldTiles, header: &WorldHeader, sky: SkyState) -> io::Result<()> {
+    fn world(
+        &mut self,
+        world: &WorldTiles,
+        header: &WorldHeader,
+        sky: SkyState,
+        entities: Option<&EntityScene>,
+    ) -> io::Result<()> {
         let camera = self.camera;
         let viewport = camera.viewport;
         let gradient = sky.sky_gradient();
@@ -915,7 +1016,7 @@ impl Draw<'_> {
         let Some(bounds) = window(44) else {
             return Ok(());
         };
-        self.compiler.lights.update(world, bounds, sky);
+        self.compiler.lights.update(world, bounds, sky, entities);
         let center = IVec2::new(
             (camera.position.x / TILE_SIZE_PX).floor() as i32,
             (camera.position.y / TILE_SIZE_PX).floor() as i32,
@@ -1627,50 +1728,6 @@ impl Draw<'_> {
     }
 }
 
-// Player sheets use a 40 × 56 stride. The final two transparent rows are
-// omitted from the head sheets. Row 53 is the last pixel of the shoe outline.
-fn cell(col: u8, row: u8) -> Rect {
-    Rect::new(i32::from(col) * 40, i32::from(row) * 56, 40, 54)
-}
-
-// The 9 × 4 composite sheets have separate near and far arm cells. The
-// first row contains the standing pose and four stages of a tool swing.
-fn arm_cells(body: u8) -> (Rect, Rect) {
-    let (near, far) = match body {
-        0..=4 => ((2 + body, 0), (2, 2)),
-        5 => ((2, 1), (2, 3)),
-        6..=7 | 18..=19 => ((4, 1), (4, 3)),
-        8 | 17 => ((3, 1), (3, 3)),
-        9 | 16 => ((5, 1), (5, 3)),
-        _ => ((6, 1), (6, 3)),
-    };
-    (cell(near.0, near.1), cell(far.0, far.1))
-}
-
-fn grip(arm: Rect, item: Sheet, facing_right: bool) -> Vec2 {
-    let (x, y) = match (arm.x / 40, arm.y / 56) {
-        (3, 0) | (2, 1) => (11., 20.),
-        (4, 0) => (25., 21.),
-        (5, 0) => (28., 35.),
-        (6, 0) => (25., 40.),
-        (3, 1) => (16., 35.),
-        (4, 1) => (14., 35.),
-        (5, 1) => (18., 35.),
-        (6, 1) => (20., 35.),
-        _ => (13., 40.),
-    };
-    let width = item.width as f32;
-    let height = item.height as f32;
-    let left = x - (width * 0.5).min(5.);
-    let left = if facing_right {
-        left
-    } else {
-        40. - left - width
-    };
-    let top = y - height + (height * 0.5).min(5.);
-    Vec2::new(left, top)
-}
-
 fn centered_rect(center: Vec2, tex: Sheet, scale: f32) -> Rect {
     let width = (tex.width as f32 * scale).round() as u32;
     let height = (tex.height as f32 * scale).round() as u32;
@@ -1682,21 +1739,92 @@ fn centered_rect(center: Vec2, tex: Sheet, scale: f32) -> Rect {
     )
 }
 
+impl EntityCanvas for Draw<'_> {
+    fn ordinary_npc(&mut self, npc: &NpcVisual) -> io::Result<()> {
+        self.npc(npc)
+    }
+
+    fn begin_projectiles(&mut self) {
+        self.layer = RenderLayer::Projectiles;
+    }
+
+    fn paint(&mut self, asset: EntityTexture, layout: impl FnOnce(Rect) -> Pose) -> io::Result<()> {
+        let Some(sheet) = self.texture(Asset::Entity(asset))? else {
+            if asset == EntityTexture::Dust {
+                let pose = layout(Rect::new(0, 0, 4, 4));
+                self.solid(pose.dest(&self.camera), Style::tinted(pose.tint));
+            }
+            return Ok(());
+        };
+        let p = layout(sheet.bounds());
+        let dest = p.dest(&self.camera);
+        let light = self.compiler.lights.entity(p.center, p.light);
+        let style = Style {
+            flip: p.flip,
+            light: [light; 4],
+            tint: p.tint,
+            ..Style::WHITE
+        };
+        if p.angle == 0. {
+            self.sprite(sheet, p.src, dest, style);
+        } else if p.angle.is_finite() && !dest.is_empty() {
+            // Rotate all atlas pieces around the original unsplit frame pivot.
+            let first = self.frame.vertices.len();
+            self.sprite_inner(sheet, p.src, dest, style, true);
+            let cx = dest.x as f32 + dest.width as f32 * 0.5 + self.frame.viewport.x as f32;
+            let cy = dest.y as f32 + dest.height as f32 * 0.5 + self.frame.viewport.y as f32;
+            let (s, c) = p.angle.sin_cos();
+            for v in &mut self.frame.vertices[first..] {
+                let x = v.pos[0] - cx;
+                let y = v.pos[1] - cy;
+                v.pos = [cx + x * c - y * s, cy + x * s + y * c];
+            }
+        }
+        Ok(())
+    }
+
+    fn combat(&mut self, t: &CombatText) -> io::Result<()> {
+        let (font, color, outline) = text_style(t);
+        let value = t.value.to_string();
+        let center = self.camera.world_to_screen(t.position);
+        // At most eleven distinct glyphs per font. Never cache an entire
+        // damage value or a transient alpha/scale in the persistent atlas.
+        let mut glyphs = Vec::with_capacity(value.len());
+        let mut width = 0.;
+        for ch in value.chars() {
+            if let Some(glyph) = self.texture(Asset::Glyph(font, ch))? {
+                let advance = glyph.width as f32 * t.scale;
+                glyphs.push((glyph, width + advance * 0.5));
+                width += advance;
+            }
+        }
+        let r = (2. * t.scale).round().max(1.) as i32;
+        let d = (r as f32 * std::f32::consts::FRAC_1_SQRT_2).round() as i32;
+        for (dx, dy) in [
+            (-r, 0),
+            (r, 0),
+            (0, -r),
+            (0, r),
+            (-d, -d),
+            (-d, d),
+            (d, -d),
+            (d, d),
+            (0, 0),
+        ] {
+            let style = Style::tinted(if dx == 0 && dy == 0 { color } else { outline });
+            for &(glyph, x) in &glyphs {
+                let at = center + Vec2::new(x - width * 0.5 + dx as f32, dy as f32);
+                self.full(glyph, centered_rect(at, glyph, t.scale), style);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Draw<'_> {
     fn entities(&mut self, scene: &EntityScene) -> io::Result<()> {
         self.layer = RenderLayer::Entities;
-        for item in &scene.dropped_items {
-            self.centered(Asset::Item(item.item_id), item.position, item.light)?;
-        }
-        for npc in &scene.npcs {
-            self.npc(npc)?;
-        }
-        for player in &scene.players {
-            self.player(player)?;
-        }
-        for p in &scene.projectiles {
-            self.centered(Asset::Projectile(p.projectile_id), p.position, p.light)?;
-        }
+        draw_entities(self, scene)?;
         if let Some(hud) = &scene.hud {
             self.layer = RenderLayer::Ui;
             self.hud(hud)?;
@@ -1704,96 +1832,8 @@ impl Draw<'_> {
         Ok(())
     }
 
-    fn centered(&mut self, asset: Asset, center: Vec2, light: [f32; 3]) -> io::Result<()> {
-        if let Some(sheet) = self.texture(asset)? {
-            let origin = center - Vec2::new(sheet.width as f32, sheet.height as f32) * 0.5;
-            self.full(
-                sheet,
-                project(&self.camera, origin, sheet.bounds()),
-                Style {
-                    light: [light; 4],
-                    ..Style::WHITE
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn player(&mut self, p: &PlayerVisual) -> io::Result<()> {
-        let body = p.body_frame % 20;
-        let legs = cell(0, p.leg_frame % 20);
-        let head = cell(0, body);
-        let origin = p.position - Vec2::new(10., 12.);
-        let rise = if matches!(body,7..=9 | 14..=16) {
-            2.
-        } else {
-            0.
-        };
-        let upper = origin - Vec2::new(0., rise);
-        let dst = project(&self.camera, origin, legs);
-        let upper_dst = project(&self.camera, upper, head);
-        let style = Style {
-            flip: !p.facing_right,
-            light: [p.light; 4],
-            ..Style::WHITE
-        };
-        let (near, far) = arm_cells(body);
-        let torso = cell(u8::from(body == 5), 0);
-        let arm = |src| {
-            [
-                (7, src, p.shirt_color, upper_dst),
-                (4, src, p.undershirt_color, upper_dst),
-                (5, src, p.skin_color, upper_dst),
-            ]
-        };
-        let parts =
-            |draw: &mut Self, (part, src, tint, dest): (u8, Rect, Color, Rect)| -> io::Result<()> {
-                if dest.intersects(draw.camera.viewport)
-                    && let Some(sheet) = draw.texture(Asset::PlayerPart(0, part))?
-                {
-                    draw.sprite(sheet, src, dest, Style { tint, ..style });
-                }
-                Ok(())
-            };
-        for part in arm(far).into_iter().chain([
-            (10, legs, p.skin_color, dst),
-            (11, legs, p.pants_color, dst),
-            (12, legs, p.shoe_color, dst),
-            (3, torso, p.skin_color, upper_dst),
-            (6, torso, p.shirt_color, upper_dst),
-            (0, head, p.skin_color, dst),
-            (1, head, Color::WHITE, dst),
-            (2, head, p.eye_color, dst),
-        ]) {
-            parts(self, part)?;
-        }
-        if dst.intersects(self.camera.viewport)
-            && let Some(hair) = self.texture(Asset::PlayerHair(p.hair_style))?
-        {
-            self.sprite(
-                hair,
-                cell(0, body.saturating_sub(6)),
-                dst,
-                Style {
-                    tint: p.hair_color,
-                    ..style
-                },
-            );
-        }
-        if let Some(id) = p.held_item
-            && let Some(item) = self.texture(Asset::Item(id))?
-        {
-            let pos = upper + grip(near, item, p.facing_right);
-            self.full(item, project(&self.camera, pos, item.bounds()), style);
-        }
-        for part in arm(near) {
-            parts(self, part)?;
-        }
-        Ok(())
-    }
-
     fn npc(&mut self, npc: &NpcVisual) -> io::Result<()> {
-        let Some(sheet) = self.texture(Asset::Npc(npc.npc_id))? else {
+        let Some(sheet) = self.texture(Asset::Entity(EntityTexture::Npc(npc.npc_id)))? else {
             return Ok(());
         };
         let h = sheet
@@ -1835,7 +1875,10 @@ impl Draw<'_> {
         let style = Style {
             flip: npc.facing_right != (npc.npc_id == 1),
             tint: npc.tint,
-            light: [npc.light; 4],
+            light: [self
+                .compiler
+                .lights
+                .entity(npc.position + npc.size * 0.5, npc.light); 4],
             ..Style::WHITE
         };
         self.sprite(sheet, src, dest, style);
@@ -1928,7 +1971,7 @@ impl Draw<'_> {
             x += (w + 4.) * size;
             let label_x = dst.x as f32 + 4. * size;
             if let Some((id, count)) = slot.filter(|&(_, count)| count != 0) {
-                if let Some(item) = self.texture(Asset::Item(id))? {
+                if let Some(item) = self.texture(Asset::Entity(EntityTexture::Item(id)))? {
                     let fit = (32. / item.width.max(item.height) as f32).min(1.);
                     self.full(item, centered_rect(center, item, fit * size), Style::WHITE);
                 }

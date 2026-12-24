@@ -301,6 +301,7 @@ impl PlayUi {
             }),
             menu: None,
             touch_layout: (state.mobile && !self.panel_open()).then_some(driver.touch.layout()),
+            ..Default::default()
         };
         let v = driver.viewport;
         let hovered = hit_test_inventory_slot(v.width, v.height, &ui, state.pointer);

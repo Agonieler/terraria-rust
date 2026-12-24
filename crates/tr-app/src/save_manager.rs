@@ -6,15 +6,39 @@
 
 #![forbid(unsafe_code)]
 
+use crate::world_bridge::{WALL_ILLUMINANT, WALL_INVISIBLE};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use tr_format::player::PlayerFile;
-use tr_format::world::World;
+use tr_core::{Color, TILE_COUNT};
+use tr_format::player::{Appearance, Colors, InventoryItem, PlayerFile, Stats};
+use tr_format::world::{
+    Bestiary, Chest, ChestSlot, Footer, Liquid, Npcs, SECTIONS, TileIds, TileRun, World,
+    WorldHeader,
+};
+use tr_sim::catalog::GameCatalog;
+use tr_sim::tiles::{LiquidKind, Slope, TileCell, coating};
+use tr_sim::worldgen::{self, EvilKind, GeneratedWorld, WorldGenConfig};
+use tr_ui::menus::{
+    CharacterCreateState, CharacterSummary, Difficulty, WorldCreateState,
+    WorldSize as MenuWorldSize, WorldSummary,
+};
 
 const REQUIRED_CONTENT_IMAGES: [&str; 3] = ["Tiles_0.xnb", "Wall_1.xnb", "Inventory_Back.xnb"];
+
+const ITEM_FLEDGLING_WINGS: i32 = 4934;
+const CHARACTER_STARTER_CLASSIC: [(i32, u16); 3] = [(3507, 1), (3509, 1), (3506, 1)];
+const CHARACTER_STARTER_JOURNEY: [(i32, u16); 6] = [
+    (3507, 1),
+    (3509, 1),
+    (3506, 1),
+    (ITEM_FLEDGLING_WINGS, 1),
+    (50, 1),
+    (8, 20),
+];
 
 /// Metadata for a decoded player `.plr` save.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +79,209 @@ pub struct ProfilePaths {
     pub players_dir: PathBuf,
     pub worlds_dir: PathBuf,
     pub content_dir: Option<PathBuf>,
+}
+
+/// Full save manager backed by real `.plr` and `.wld` files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveManager {
+    pub paths: ProfilePaths,
+}
+
+/// Convert a save root or profile paths into profile paths for [`SaveManager::new`].
+pub trait IntoSavePaths {
+    fn into_save_paths(self) -> ProfilePaths;
+}
+
+impl IntoSavePaths for ProfilePaths {
+    fn into_save_paths(self) -> ProfilePaths {
+        self
+    }
+}
+
+impl IntoSavePaths for SaveManager {
+    fn into_save_paths(self) -> ProfilePaths {
+        self.paths
+    }
+}
+
+impl IntoSavePaths for PathBuf {
+    fn into_save_paths(self) -> ProfilePaths {
+        ProfilePaths::from_root(self)
+    }
+}
+
+impl IntoSavePaths for &Path {
+    fn into_save_paths(self) -> ProfilePaths {
+        ProfilePaths::from_root(self.to_path_buf())
+    }
+}
+
+impl IntoSavePaths for &PathBuf {
+    fn into_save_paths(self) -> ProfilePaths {
+        ProfilePaths::from_root(self.clone())
+    }
+}
+
+impl IntoSavePaths for String {
+    fn into_save_paths(self) -> ProfilePaths {
+        ProfilePaths::from_root(self)
+    }
+}
+
+impl IntoSavePaths for &str {
+    fn into_save_paths(self) -> ProfilePaths {
+        ProfilePaths::from_root(self)
+    }
+}
+
+impl SaveManager {
+    /// Build a manager from profile paths or a save root.
+    pub fn new(paths: impl IntoSavePaths) -> Self {
+        Self {
+            paths: paths.into_save_paths(),
+        }
+    }
+
+    /// Build a manager beneath `root`.
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self::new(ProfilePaths::from_root(root))
+    }
+
+    /// Build a manager from resolved platform default paths.
+    pub fn default_platform() -> Self {
+        Self::new(ProfilePaths::default_platform())
+    }
+
+    /// Borrow the underlying profile paths.
+    pub fn paths(&self) -> &ProfilePaths {
+        &self.paths
+    }
+
+    /// Ensure `Players/` and `Worlds/` exist.
+    pub fn ensure_dirs(&self) -> io::Result<()> {
+        self.paths.ensure_dirs()
+    }
+
+    /// List decoded player metadata.
+    pub fn list_players(&self) -> io::Result<Vec<SavedPlayerInfo>> {
+        self.paths.list_players()
+    }
+
+    /// List decoded world metadata.
+    pub fn list_worlds(&self) -> io::Result<Vec<SavedWorldInfo>> {
+        self.paths.list_worlds()
+    }
+
+    /// Save a player atomically beneath `Players/`.
+    pub fn save_player_atomic(
+        &self,
+        file: &PlayerFile,
+        filename_stem: &str,
+    ) -> io::Result<PathBuf> {
+        self.paths.save_player_atomic(file, filename_stem)
+    }
+
+    /// Save a world atomically beneath `Worlds/`.
+    pub fn save_world_atomic(&self, world: &World, filename_stem: &str) -> io::Result<PathBuf> {
+        self.paths.save_world_atomic(world, filename_stem)
+    }
+
+    /// Decode a `.plr` from disk.
+    pub fn load_player(path: &Path) -> io::Result<PlayerFile> {
+        load_player(path)
+    }
+
+    /// Decode a `.wld` from disk.
+    pub fn load_world(path: &Path) -> io::Result<World> {
+        load_world(path)
+    }
+
+    /// Read every real `Players/*.plr` into a UI [`CharacterSummary`].
+    pub fn list_character_summaries(&self) -> io::Result<Vec<CharacterSummary>> {
+        list_character_summaries_for(&self.paths)
+    }
+
+    /// Read every real `Worlds/*.wld` header into a UI [`WorldSummary`].
+    pub fn list_world_summaries(&self) -> io::Result<Vec<WorldSummary>> {
+        list_world_summaries_for(&self.paths)
+    }
+
+    /// Create a real release-329 `.plr` character from UI form state.
+    pub fn create_character(&self, req: &CharacterCreateState) -> io::Result<PathBuf> {
+        create_character_for(&self.paths, req)
+    }
+
+    /// Generate a world with authentic dimensions from `req` and report progress.
+    pub fn create_world_with_progress<F: FnMut(f32, &str)>(
+        &self,
+        req: &WorldCreateState,
+        on_progress: F,
+    ) -> io::Result<PathBuf> {
+        let (width, height) =
+            tr_ui::menus::world_dimensions(req.size_idx).map_err(|e| io_invalid(e.to_string()))?;
+        self.create_world_sized(req, width, height, on_progress)
+    }
+
+    /// Generate a world with explicit dimensions (useful for fast tests/headless previews).
+    pub fn create_world_sized<F: FnMut(f32, &str)>(
+        &self,
+        req: &WorldCreateState,
+        width: u32,
+        height: u32,
+        on_progress: F,
+    ) -> io::Result<PathBuf> {
+        create_world_sized_for(&self.paths, req, width, height, on_progress)
+    }
+
+    /// Generate and save a world using authentic dimensions from `req`.
+    pub fn create_world(&self, req: &WorldCreateState) -> io::Result<PathBuf> {
+        self.create_world_with_progress(req, |_, _| {})
+    }
+
+    /// Delete a `.plr` and its `.bak`, `.tmp`, and `.fav` sidecars.
+    pub fn delete_player(&self, path: &Path) -> io::Result<()> {
+        delete_save_for(path)
+    }
+
+    /// Delete a `.wld` and its `.bak`, `.tmp`, and `.fav` sidecars.
+    pub fn delete_world(&self, path: &Path) -> io::Result<()> {
+        delete_save_for(path)
+    }
+
+    /// Rename the internal character name and save under the sanitized filename.
+    pub fn rename_player(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
+        rename_player_for(path, new_name)
+    }
+
+    /// Rename the internal world name/header/footer and save under the sanitized filename.
+    pub fn rename_world(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
+        rename_world_for(path, new_name)
+    }
+
+    /// Toggle the favorite flag for a `.plr` or `.wld` save and return the new value.
+    pub fn toggle_favorite(&self, path: &Path) -> io::Result<bool> {
+        toggle_favorite_for(path)
+    }
+}
+
+impl From<ProfilePaths> for SaveManager {
+    fn from(paths: ProfilePaths) -> Self {
+        Self { paths }
+    }
+}
+
+impl Default for SaveManager {
+    fn default() -> Self {
+        Self::default_platform()
+    }
+}
+
+impl Deref for SaveManager {
+    type Target = ProfilePaths;
+
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -230,6 +457,634 @@ impl ProfilePaths {
     pub fn load_world(path: &Path) -> io::Result<World> {
         load_world(path)
     }
+
+    /// Read every real `Players/*.plr` into a UI [`CharacterSummary`].
+    pub fn list_character_summaries(&self) -> io::Result<Vec<CharacterSummary>> {
+        list_character_summaries_for(self)
+    }
+
+    /// Read every real `Worlds/*.wld` header into a UI [`WorldSummary`].
+    pub fn list_world_summaries(&self) -> io::Result<Vec<WorldSummary>> {
+        list_world_summaries_for(self)
+    }
+
+    /// Create a real release-329 `.plr` character from UI form state.
+    pub fn create_character(&self, req: &CharacterCreateState) -> io::Result<PathBuf> {
+        create_character_for(self, req)
+    }
+
+    /// Generate a world with authentic dimensions from `req` and report progress.
+    pub fn create_world_with_progress<F: FnMut(f32, &str)>(
+        &self,
+        req: &WorldCreateState,
+        on_progress: F,
+    ) -> io::Result<PathBuf> {
+        let (width, height) =
+            tr_ui::menus::world_dimensions(req.size_idx).map_err(|e| io_invalid(e.to_string()))?;
+        self.create_world_sized(req, width, height, on_progress)
+    }
+
+    /// Generate a world with explicit dimensions (useful for fast tests/headless previews).
+    pub fn create_world_sized<F: FnMut(f32, &str)>(
+        &self,
+        req: &WorldCreateState,
+        width: u32,
+        height: u32,
+        on_progress: F,
+    ) -> io::Result<PathBuf> {
+        create_world_sized_for(self, req, width, height, on_progress)
+    }
+
+    /// Generate and save a world using authentic dimensions from `req`.
+    pub fn create_world(&self, req: &WorldCreateState) -> io::Result<PathBuf> {
+        self.create_world_with_progress(req, |_, _| {})
+    }
+
+    /// Delete a save and its `.bak`, `.tmp`, and `.fav` sidecars.
+    pub fn delete_player(&self, path: &Path) -> io::Result<()> {
+        delete_save_for(path)
+    }
+
+    /// Delete a save and its `.bak`, `.tmp`, and `.fav` sidecars.
+    pub fn delete_world(&self, path: &Path) -> io::Result<()> {
+        delete_save_for(path)
+    }
+
+    /// Rename the internal character name and save under the sanitized filename.
+    pub fn rename_player(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
+        rename_player_for(path, new_name)
+    }
+
+    /// Rename the internal world name/header/footer and save under the sanitized filename.
+    pub fn rename_world(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
+        rename_world_for(path, new_name)
+    }
+
+    /// Toggle the favorite flag for a `.plr` or `.wld` save and return the new value.
+    pub fn toggle_favorite(&self, path: &Path) -> io::Result<bool> {
+        toggle_favorite_for(path)
+    }
+}
+
+fn io_invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn validate_save_name(name: &str, max_chars: usize) -> io::Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(io_invalid("name cannot be empty"));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(io_invalid("name is too long"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(io_invalid("name contains a control character"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn rgb(color: Color) -> [u8; 3] {
+    [color.r, color.g, color.b]
+}
+
+fn favorite_sidecar(path: &Path) -> PathBuf {
+    path_with_suffix(path, ".fav")
+}
+
+fn alternate_favorite_sidecar(path: &Path) -> Option<PathBuf> {
+    let alternate = path.with_extension("fav");
+    let primary = favorite_sidecar(path);
+    (alternate != primary).then_some(alternate)
+}
+
+fn read_favorite_sidecar(path: &Path) -> io::Result<Option<bool>> {
+    let primary = favorite_sidecar(path);
+    match fs::read(&primary) {
+        Ok(bytes) => return Ok(Some(parse_favorite_marker(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(alternate) = alternate_favorite_sidecar(path) {
+        match fs::read(alternate) {
+            Ok(bytes) => return Ok(Some(parse_favorite_marker(&bytes))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn remove_favorite_markers(path: &Path) -> io::Result<()> {
+    let primary = favorite_sidecar(path);
+    remove_if_exists(&primary)?;
+    remove_if_exists(&path_with_suffix(&primary, ".tmp"))?;
+    if let Some(alternate) = alternate_favorite_sidecar(path) {
+        remove_if_exists(&alternate)?;
+        remove_if_exists(&path_with_suffix(&alternate, ".tmp"))?;
+    }
+    Ok(())
+}
+
+fn parse_favorite_marker(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
+}
+
+fn write_favorite_sidecar(path: &Path, favorite: bool) -> io::Result<()> {
+    let sidecar = favorite_sidecar(path);
+    if let Some(parent) = sidecar.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path_with_suffix(&sidecar, ".tmp");
+    fs::write(&temp, if favorite { b"1" } else { b"0" })?;
+    if let Err(error) = fs::rename(&temp, &sidecar) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn effective_favorite(path: &Path, metadata_favorite: bool) -> bool {
+    match read_favorite_sidecar(path) {
+        Ok(Some(value)) => value,
+        _ => metadata_favorite,
+    }
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn cleanup_sidecars(path: &Path) -> io::Result<()> {
+    for suffix in [".bak", ".tmp", ".fav"] {
+        remove_if_exists(&path_with_suffix(path, suffix))?;
+    }
+    let alternate = path.with_extension("fav");
+    if alternate != favorite_sidecar(path) {
+        remove_if_exists(&alternate)?;
+    }
+    Ok(())
+}
+
+fn delete_save_for(path: &Path) -> io::Result<()> {
+    remove_if_exists(path)?;
+    cleanup_sidecars(path)
+}
+
+fn list_character_summaries_for(paths: &ProfilePaths) -> io::Result<Vec<CharacterSummary>> {
+    let entries = match fs::read_dir(&paths.players_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut summaries = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() || !has_extension(&path, "plr") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(player) = PlayerFile::decode(&bytes) else {
+            continue;
+        };
+        let favorite = effective_favorite(&path, player.metadata.is_favorite());
+        summaries.push(character_summary(&path, &player, favorite));
+    }
+    summaries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.path_hint.cmp(&right.path_hint))
+    });
+    Ok(summaries)
+}
+
+fn character_summary(path: &Path, player: &PlayerFile, favorite: bool) -> CharacterSummary {
+    CharacterSummary {
+        favorite,
+        cloud: false,
+        name: player.name.clone(),
+        max_life: u32::try_from(player.stats.max_life.max(0)).unwrap_or(0),
+        max_mana: u32::try_from(player.stats.max_mana.max(0)).unwrap_or(0),
+        difficulty: Difficulty::from_index(player.difficulty).unwrap_or_default(),
+        path_hint: path.to_string_lossy().into_owned(),
+    }
+}
+
+fn list_world_summaries_for(paths: &ProfilePaths) -> io::Result<Vec<WorldSummary>> {
+    let entries = match fs::read_dir(&paths.worlds_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut summaries = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() || !has_extension(&path, "wld") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(world) = World::decode(&bytes) else {
+            continue;
+        };
+        let favorite = effective_favorite(&path, world.metadata.is_favorite());
+        summaries.push(world_summary(&path, &world, favorite));
+    }
+    summaries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.path_hint.cmp(&right.path_hint))
+    });
+    Ok(summaries)
+}
+
+fn world_summary(path: &Path, world: &World, favorite: bool) -> WorldSummary {
+    let width = u32::try_from(world.header.width.max(0)).unwrap_or(0);
+    let height = u32::try_from(world.header.height.max(0)).unwrap_or(0);
+    let game_mode = u8::try_from(world.header.game_mode).unwrap_or(u8::MAX);
+    WorldSummary {
+        seed: world.header.seed.clone(),
+        favorite,
+        size: summary_world_size(width, height),
+        name: world.header.name.clone(),
+        width,
+        height,
+        evil_is_crimson: world.header.crimson,
+        difficulty: Difficulty::from_index(game_mode).unwrap_or_default(),
+        hardmode: world.header.hardmode,
+        path_hint: path.to_string_lossy().into_owned(),
+    }
+}
+
+fn summary_world_size(width: u32, height: u32) -> MenuWorldSize {
+    if width <= 4200 && height <= 1200 {
+        MenuWorldSize::Small
+    } else if width <= 6400 && height <= 1800 {
+        MenuWorldSize::Medium
+    } else {
+        MenuWorldSize::Large
+    }
+}
+
+fn create_character_for(paths: &ProfilePaths, req: &CharacterCreateState) -> io::Result<PathBuf> {
+    req.validate().map_err(|e| io_invalid(e.to_string()))?;
+    let name = validate_save_name(&req.name, 20)?;
+    let starter = if req.difficulty == Difficulty::Journey {
+        &CHARACTER_STARTER_JOURNEY[..]
+    } else {
+        &CHARACTER_STARTER_CLASSIC[..]
+    };
+    let mut inventory = [InventoryItem::default(); 58];
+    for (slot, &(item_id, stack)) in starter.iter().enumerate() {
+        inventory[slot] = InventoryItem {
+            item_id,
+            stack: i32::from(stack),
+            prefix: 0,
+            favorite: false,
+        };
+    }
+    let player = PlayerFile {
+        name: name.clone(),
+        difficulty: req.difficulty.as_index(),
+        appearance: Appearance {
+            hair_style: i32::from(req.hair_style),
+            hair_dye: 0,
+            team: 0,
+            hidden_accessories: 0,
+            hidden_equipment: 0,
+            skin_variant: req.clothing_style,
+        },
+        stats: Stats {
+            life: 100,
+            max_life: 100,
+            mana: 20,
+            max_mana: 20,
+            ..Stats::default()
+        },
+        colors: Colors {
+            hair: rgb(req.hair_color),
+            skin: rgb(req.skin_color),
+            eyes: rgb(req.eye_color),
+            shirt: rgb(req.shirt_color),
+            undershirt: rgb(req.undershirt_color),
+            pants: rgb(req.pants_color),
+            shoes: rgb(req.shoe_color),
+        },
+        inventory,
+        ..PlayerFile::default()
+    };
+    let path = paths.save_player_atomic(&player, &name)?;
+    remove_favorite_markers(&path)?;
+    Ok(path)
+}
+
+fn seed_from_text(text: &str) -> u64 {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<u64>() {
+        return value;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in trimmed.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn world_id_from_seed(seed: u64) -> i32 {
+    let mixed = seed ^ seed.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    let id = i32::try_from(mixed & 0x7fff_ffff).unwrap_or(1);
+    id.max(1)
+}
+
+fn frame_important_table() -> [bool; TILE_COUNT] {
+    let catalog = GameCatalog::starter_vanilla();
+    let mut important = [false; TILE_COUNT];
+    for tile in &catalog.tiles {
+        important[tile.id.index()] = tile.frame_important;
+    }
+    important
+}
+
+fn slope_to_shape(slope: Slope) -> u8 {
+    match slope {
+        Slope::Full => 0,
+        Slope::HalfBrick => 1,
+        Slope::BottomLeft => 2,
+        Slope::BottomRight => 3,
+        Slope::TopLeft => 4,
+        Slope::TopRight => 5,
+    }
+}
+
+fn run_from_cell(cell: &TileCell, frame_important: &[bool; TILE_COUNT]) -> TileRun {
+    let frame = cell
+        .active
+        .filter(|tile| frame_important[tile.index()])
+        .map(|_| [cell.frame_x, cell.frame_y]);
+    let tile_paint = cell
+        .active
+        .and_then(|_| (cell.tile_paint != 0).then_some(cell.tile_paint));
+    let wall_paint = cell
+        .wall
+        .and_then(|_| (cell.wall_paint != 0).then_some(cell.wall_paint));
+    let liquid = match cell.liquid_kind {
+        LiquidKind::None => None,
+        LiquidKind::Water => Some((Liquid::Water, cell.liquid_amount)),
+        LiquidKind::Lava => Some((Liquid::Lava, cell.liquid_amount)),
+        LiquidKind::Honey => Some((Liquid::Honey, cell.liquid_amount)),
+        LiquidKind::Shimmer => Some((Liquid::Shimmer, cell.liquid_amount)),
+    };
+    TileRun {
+        repeats: 0,
+        ids: TileIds {
+            tile: cell.active,
+            wall: cell.wall,
+        },
+        frame,
+        tile_paint,
+        wall_paint,
+        liquid,
+        wires: cell.wires,
+        shape: slope_to_shape(cell.slope),
+        actuator: cell.actuator,
+        inactive: cell.actuated,
+        invisible_tile: cell.has_coating(coating::INVISIBLE),
+        invisible_wall: cell.coatings & WALL_INVISIBLE != 0,
+        fullbright_tile: cell.has_coating(coating::ILLUMINANT),
+        fullbright_wall: cell.coatings & WALL_ILLUMINANT != 0,
+        encoding: [0; 4],
+    }
+}
+
+fn world_from_generated(
+    name: &str,
+    seed_text: &str,
+    seed_value: u64,
+    difficulty: Difficulty,
+    evil_is_crimson: bool,
+    generated: &GeneratedWorld,
+) -> io::Result<World> {
+    let width = generated.tiles.width();
+    let height = generated.tiles.height();
+    if width == 0 || height == 0 {
+        return Err(io_invalid("generated world has zero dimensions"));
+    }
+    let width_i32 = i32::try_from(width).map_err(|_| io_invalid("world width too large"))?;
+    let height_i32 = i32::try_from(height).map_err(|_| io_invalid("world height too large"))?;
+    let id = world_id_from_seed(seed_value);
+    let header = WorldHeader {
+        name: name.to_owned(),
+        seed: seed_text.to_owned(),
+        id,
+        right: width_i32.saturating_mul(16),
+        bottom: height_i32.saturating_mul(16),
+        width: width_i32,
+        height: height_i32,
+        game_mode: i32::from(difficulty.as_index()),
+        crimson: evil_is_crimson,
+        spawn: [generated.spawn.x, generated.spawn.y],
+        surface: f64::from(generated.surface_y),
+        rock_layer: f64::from(generated.rock_y),
+        daytime: true,
+        ..WorldHeader::default()
+    };
+    let important = frame_important_table();
+    let cells = generated.tiles.cells();
+    let mut columns = Vec::with_capacity(width);
+    for x in 0..width {
+        let mut column = Vec::new();
+        let mut previous: Option<TileCell> = None;
+        for y in 0..height {
+            let cell = cells[y * width + x];
+            if previous == Some(cell) {
+                if let Some(last) = column.last_mut() {
+                    let run: &mut TileRun = last;
+                    run.repeats = run.repeats.saturating_add(1);
+                }
+            } else {
+                column.push(run_from_cell(&cell, &important));
+                previous = Some(cell);
+            }
+        }
+        columns.push(column);
+    }
+    let mut chests = Vec::new();
+    for structure in &generated.structures {
+        for placed in &structure.chests {
+            let slots = placed
+                .loot
+                .iter()
+                .map(|entry| ChestSlot {
+                    stack: i16::try_from(entry.count).unwrap_or(i16::MAX),
+                    item_id: i32::from(entry.item_id.get()),
+                    prefix: 0,
+                })
+                .collect();
+            chests.push(Chest {
+                x: placed.pos.x,
+                y: placed.pos.y,
+                name: String::new(),
+                slots,
+            });
+        }
+    }
+    Ok(World {
+        metadata: Default::default(),
+        offsets: [0; SECTIONS.len()],
+        frame_important: important,
+        frame_padding: 0,
+        header,
+        columns,
+        chests,
+        signs: Vec::new(),
+        npcs: Npcs::default(),
+        entities: Vec::new(),
+        plates: Vec::new(),
+        rooms: Vec::new(),
+        bestiary: Bestiary::default(),
+        powers: Vec::new(),
+        footer: Footer {
+            valid: true,
+            name: name.to_owned(),
+            id,
+        },
+    })
+}
+
+fn create_world_sized_for<F: FnMut(f32, &str)>(
+    paths: &ProfilePaths,
+    req: &WorldCreateState,
+    width: u32,
+    height: u32,
+    mut on_progress: F,
+) -> io::Result<PathBuf> {
+    req.validate().map_err(|e| io_invalid(e.to_string()))?;
+    let name = validate_save_name(&req.name, 30)?;
+    if !(1..=8400).contains(&width) || !(1..=2400).contains(&height) {
+        return Err(io_invalid("world dimensions out of range"));
+    }
+    paths.ensure_dirs()?;
+    let seed_text = req.seed.clone();
+    let seed_value = seed_from_text(&seed_text);
+    let evil_is_crimson = tr_ui::menus::resolve_evil_is_crimson(req.evil_mode, &seed_text, &name)
+        .map_err(|e| io_invalid(e.to_string()))?;
+    let evil = if evil_is_crimson {
+        EvilKind::Crimson
+    } else {
+        EvilKind::Corruption
+    };
+    let size = tr_sim::worldgen::WorldSize::Custom { width, height };
+    on_progress(0.05, "Generating terrain...");
+    let generated = worldgen::generate_world(WorldGenConfig::new(seed_value, size, evil));
+    on_progress(0.45, "Carving caverns...");
+    let world = world_from_generated(
+        &name,
+        &seed_text,
+        seed_value,
+        req.difficulty,
+        evil_is_crimson,
+        &generated,
+    )?;
+    on_progress(0.62, "Growing trees...");
+    on_progress(0.74, "Placing chests...");
+    on_progress(0.86, "Settling liquids...");
+    let bytes = world.encode()?;
+    let stem = sanitize_filename_stem(&name);
+    let path = paths.worlds_dir.join(format!("{stem}.wld"));
+    atomic_write_with_backup(&path, &bytes)?;
+    remove_favorite_markers(&path)?;
+    on_progress(1.0, "Saving world...");
+    Ok(path)
+}
+
+fn toggle_favorite_for(path: &Path) -> io::Result<bool> {
+    let metadata_favorite = if has_extension(path, "plr") {
+        load_player(path)?.metadata.is_favorite()
+    } else if has_extension(path, "wld") {
+        load_world(path)?.metadata.is_favorite()
+    } else {
+        return Err(io_invalid("unsupported save file extension"));
+    };
+    let sidecar_favorite = read_favorite_sidecar(path)?;
+    let current = sidecar_favorite.unwrap_or(metadata_favorite);
+    let next = !current;
+    if next == metadata_favorite {
+        remove_favorite_markers(path)?;
+    } else {
+        write_favorite_sidecar(path, next)?;
+    }
+    Ok(next)
+}
+
+fn finish_rename(source: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    if source == destination {
+        atomic_write_with_backup(destination, bytes)?;
+        return Ok(());
+    }
+    atomic_write_with_backup(destination, bytes)?;
+    let source_primary = favorite_sidecar(source);
+    let source_marker = if source_primary.is_file() {
+        Some(source_primary)
+    } else {
+        alternate_favorite_sidecar(source).filter(|alternate| alternate.is_file())
+    };
+    remove_favorite_markers(destination)?;
+    if let Some(marker) = source_marker {
+        fs::rename(marker, favorite_sidecar(destination))?;
+    }
+    remove_if_exists(source)?;
+    for suffix in [".bak", ".tmp"] {
+        remove_if_exists(&path_with_suffix(source, suffix))?;
+    }
+    remove_favorite_markers(source)?;
+    Ok(())
+}
+
+fn rename_player_for(path: &Path, new_name: &str) -> io::Result<PathBuf> {
+    let name = validate_save_name(new_name, 20)?;
+    let mut player = load_player(path)?;
+    player.name = name.clone();
+    let bytes = player.encode()?;
+    let stem = sanitize_filename_stem(&name);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let destination = parent.join(format!("{stem}.plr"));
+    finish_rename(path, &destination, &bytes)?;
+    Ok(destination)
+}
+
+fn rename_world_for(path: &Path, new_name: &str) -> io::Result<PathBuf> {
+    let name = validate_save_name(new_name, 30)?;
+    let mut world = load_world(path)?;
+    world.header.name.clone_from(&name);
+    world.footer.name.clone_from(&name);
+    let bytes = world.encode()?;
+    let stem = sanitize_filename_stem(&name);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let destination = parent.join(format!("{stem}.wld"));
+    finish_rename(path, &destination, &bytes)?;
+    Ok(destination)
 }
 
 /// Decode a `.plr` from `path`.
@@ -800,5 +1655,361 @@ mod tests {
         assert_eq!(found, Some(temp.path.clone()));
         let report = validate_content_dir(&found.unwrap());
         assert!(!report.valid);
+    }
+
+    #[test]
+    fn create_character_and_list_summaries_round_trip() {
+        let temp = TempDir::new("create-character");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = CharacterCreateState {
+            name: "Alice".into(),
+            difficulty: Difficulty::Hardcore,
+            hair_style: 42,
+            clothing_style: 5,
+            hair_color: Color::rgb(1, 2, 3),
+            eye_color: Color::rgb(4, 5, 6),
+            skin_color: Color::rgb(7, 8, 9),
+            undershirt_color: Color::rgb(10, 11, 12),
+            shirt_color: Color::rgb(13, 14, 15),
+            pants_color: Color::rgb(16, 17, 18),
+            shoe_color: Color::rgb(19, 20, 21),
+            ..CharacterCreateState::default()
+        };
+
+        let path = manager.create_character(&form).unwrap();
+        assert_eq!(path, manager.paths.players_dir.join("Alice.plr"));
+        assert!(path.is_file());
+
+        let loaded = SaveManager::load_player(&path).unwrap();
+        assert_eq!(loaded.name, "Alice");
+        assert_eq!(loaded.difficulty, Difficulty::Hardcore.as_index());
+        assert_eq!(loaded.appearance.hair_style, 42);
+        assert_eq!(loaded.appearance.skin_variant, 5);
+        assert_eq!(loaded.stats.life, 100);
+        assert_eq!(loaded.stats.max_life, 100);
+        assert_eq!(loaded.stats.mana, 20);
+        assert_eq!(loaded.stats.max_mana, 20);
+        assert_eq!(loaded.colors.hair, [1, 2, 3]);
+        assert_eq!(loaded.colors.eyes, [4, 5, 6]);
+        assert_eq!(loaded.colors.skin, [7, 8, 9]);
+        assert_eq!(loaded.colors.undershirt, [10, 11, 12]);
+        assert_eq!(loaded.colors.shirt, [13, 14, 15]);
+        assert_eq!(loaded.colors.pants, [16, 17, 18]);
+        assert_eq!(loaded.colors.shoes, [19, 20, 21]);
+        assert_eq!(loaded.inventory[0].item_id, 3507);
+        assert_eq!(loaded.inventory[1].item_id, 3509);
+        assert_eq!(loaded.inventory[2].item_id, 3506);
+        assert_eq!(loaded.inventory[3].item_id, 0);
+
+        let summaries = manager.list_character_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.name, "Alice");
+        assert_eq!(summary.difficulty, Difficulty::Hardcore);
+        assert_eq!(summary.max_life, 100);
+        assert_eq!(summary.max_mana, 20);
+        assert!(!summary.favorite);
+        assert!(!summary.cloud);
+        assert_eq!(summary.path_hint, path.to_string_lossy());
+    }
+
+    #[test]
+    fn create_journey_character_has_journey_starter_items() {
+        let temp = TempDir::new("journey-character");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = CharacterCreateState {
+            name: "Traveller".into(),
+            difficulty: Difficulty::Journey,
+            ..CharacterCreateState::default()
+        };
+        let path = manager.create_character(&form).unwrap();
+        let loaded = SaveManager::load_player(&path).unwrap();
+        assert_eq!(loaded.difficulty, Difficulty::Journey.as_index());
+        assert_eq!(loaded.inventory[0].item_id, 3507);
+        assert_eq!(loaded.inventory[1].item_id, 3509);
+        assert_eq!(loaded.inventory[2].item_id, 3506);
+        let items = &loaded.inventory[..6];
+        assert!(
+            items
+                .iter()
+                .any(|item| item.item_id == ITEM_FLEDGLING_WINGS)
+        );
+        assert!(items.iter().any(|item| item.item_id == 50));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.item_id == 8 && item.stack == 20)
+        );
+
+        let summaries = manager.list_character_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].difficulty, Difficulty::Journey);
+    }
+
+    #[test]
+    fn create_character_rejects_invalid_form() {
+        let temp = TempDir::new("invalid-character");
+        let manager = SaveManager::from_root(&temp.path);
+        let blank = CharacterCreateState {
+            name: "   ".into(),
+            ..CharacterCreateState::default()
+        };
+        assert!(manager.create_character(&blank).is_err());
+        let bad_style = CharacterCreateState {
+            name: "Bad".into(),
+            hair_style: 166,
+            ..CharacterCreateState::default()
+        };
+        assert!(manager.create_character(&bad_style).is_err());
+        assert!(manager.list_character_summaries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_world_sized_and_list_summaries_round_trip() {
+        let temp = TempDir::new("create-world");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = WorldCreateState {
+            name: "Crimson Test".into(),
+            size_idx: 0,
+            difficulty: Difficulty::Expert,
+            evil_mode: 2,
+            seed: "67890".into(),
+        };
+        let mut progress = Vec::new();
+        let path = manager
+            .create_world_sized(&form, 240, 120, |value, label| {
+                progress.push((value, label.to_owned()));
+            })
+            .unwrap();
+        assert_eq!(path, manager.paths.worlds_dir.join("Crimson Test.wld"));
+        assert!(path.is_file());
+
+        let labels: Vec<&str> = progress.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Generating terrain...",
+                "Carving caverns...",
+                "Growing trees...",
+                "Placing chests...",
+                "Settling liquids...",
+                "Saving world...",
+            ]
+        );
+        assert!(progress.windows(2).all(|window| window[0].0 < window[1].0));
+        assert_eq!(progress.last().unwrap().0, 1.0);
+
+        let loaded = SaveManager::load_world(&path).unwrap();
+        assert_eq!(loaded.header.name, "Crimson Test");
+        assert_eq!(loaded.header.seed, "67890");
+        assert_eq!(loaded.header.width, 240);
+        assert_eq!(loaded.header.height, 120);
+        assert!(loaded.header.crimson);
+        assert_eq!(
+            loaded.header.game_mode,
+            i32::from(Difficulty::Expert.as_index())
+        );
+        assert!(!loaded.header.hardmode);
+        assert_eq!(loaded.footer.name, "Crimson Test");
+        assert_eq!(loaded.footer.id, loaded.header.id);
+        assert_eq!(loaded.columns.len(), 240);
+        assert!(loaded.columns.iter().all(|column| {
+            column
+                .iter()
+                .map(|run| u32::from(run.repeats) + 1)
+                .sum::<u32>()
+                == 120
+        }));
+
+        let summaries = manager.list_world_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.name, "Crimson Test");
+        assert_eq!(summary.seed, "67890");
+        assert_eq!(summary.width, 240);
+        assert_eq!(summary.height, 120);
+        assert_eq!(summary.size, MenuWorldSize::Small);
+        assert!(summary.evil_is_crimson);
+        assert_eq!(summary.difficulty, Difficulty::Expert);
+        assert!(!summary.hardmode);
+        assert!(!summary.favorite);
+        assert_eq!(summary.path_hint, path.to_string_lossy());
+    }
+
+    #[test]
+    fn create_world_random_evil_matches_ui_summary_resolution() {
+        let temp = TempDir::new("random-evil-world");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = WorldCreateState {
+            name: "Random World".into(),
+            size_idx: 0,
+            difficulty: Difficulty::Journey,
+            evil_mode: 0,
+            seed: "random seed".into(),
+        };
+        let expected =
+            tr_ui::menus::resolve_evil_is_crimson(form.evil_mode, &form.seed, &form.name).unwrap();
+        let path = manager
+            .create_world_sized(&form, 120, 80, |_, _| {})
+            .unwrap();
+        let loaded = SaveManager::load_world(&path).unwrap();
+        assert_eq!(loaded.header.crimson, expected);
+        assert_eq!(
+            loaded.header.game_mode,
+            i32::from(Difficulty::Journey.as_index())
+        );
+
+        let summaries = manager.list_world_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].evil_is_crimson, expected);
+        assert_eq!(summaries[0].difficulty, Difficulty::Journey);
+    }
+
+    #[test]
+    fn toggle_favorite_persists_in_summaries_and_clears_sidecar() {
+        let temp = TempDir::new("toggle-favorite");
+        let manager = SaveManager::from_root(&temp.path);
+        let player_form = CharacterCreateState {
+            name: "FavChar".into(),
+            ..CharacterCreateState::default()
+        };
+        let player_path = manager.create_character(&player_form).unwrap();
+        assert!(!manager.list_character_summaries().unwrap()[0].favorite);
+        assert!(manager.toggle_favorite(&player_path).unwrap());
+        assert!(favorite_sidecar(&player_path).is_file());
+        assert!(manager.list_character_summaries().unwrap()[0].favorite);
+        assert!(!manager.toggle_favorite(&player_path).unwrap());
+        assert!(!favorite_sidecar(&player_path).exists());
+        assert!(!manager.list_character_summaries().unwrap()[0].favorite);
+
+        let world_form = WorldCreateState {
+            name: "FavWorld".into(),
+            size_idx: 0,
+            difficulty: Difficulty::Classic,
+            evil_mode: 1,
+            seed: "1".into(),
+        };
+        let world_path = manager
+            .create_world_sized(&world_form, 80, 60, |_, _| {})
+            .unwrap();
+        assert!(!manager.list_world_summaries().unwrap()[0].favorite);
+        assert!(manager.toggle_favorite(&world_path).unwrap());
+        assert!(manager.list_world_summaries().unwrap()[0].favorite);
+        assert!(!manager.toggle_favorite(&world_path).unwrap());
+        assert!(!manager.list_world_summaries().unwrap()[0].favorite);
+    }
+
+    #[test]
+    fn rename_player_updates_internal_name_file_and_favorite() {
+        let temp = TempDir::new("rename-player");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = CharacterCreateState {
+            name: "Old Hero".into(),
+            ..CharacterCreateState::default()
+        };
+        let old_path = manager.create_character(&form).unwrap();
+        assert!(manager.toggle_favorite(&old_path).unwrap());
+        fs::write(path_with_suffix(&old_path, ".bak"), b"old backup").unwrap();
+
+        let new_path = manager.rename_player(&old_path, "New Hero").unwrap();
+        assert_eq!(new_path, manager.paths.players_dir.join("New Hero.plr"));
+        assert!(new_path.is_file());
+        assert!(!old_path.exists());
+        assert!(!path_with_suffix(&old_path, ".bak").exists());
+        assert!(!favorite_sidecar(&old_path).exists());
+        assert!(favorite_sidecar(&new_path).is_file());
+
+        let loaded = SaveManager::load_player(&new_path).unwrap();
+        assert_eq!(loaded.name, "New Hero");
+        let summaries = manager.list_character_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "New Hero");
+        assert!(summaries[0].favorite);
+        assert_eq!(summaries[0].path_hint, new_path.to_string_lossy());
+    }
+
+    #[test]
+    fn rename_world_updates_header_footer_file_and_favorite() {
+        let temp = TempDir::new("rename-world");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = WorldCreateState {
+            name: "Old World".into(),
+            size_idx: 0,
+            difficulty: Difficulty::Classic,
+            evil_mode: 2,
+            seed: "seed-1".into(),
+        };
+        let old_path = manager
+            .create_world_sized(&form, 100, 70, |_, _| {})
+            .unwrap();
+        assert!(manager.toggle_favorite(&old_path).unwrap());
+        fs::write(path_with_suffix(&old_path, ".bak"), b"old backup").unwrap();
+
+        let new_path = manager.rename_world(&old_path, "New World").unwrap();
+        assert_eq!(new_path, manager.paths.worlds_dir.join("New World.wld"));
+        assert!(new_path.is_file());
+        assert!(!old_path.exists());
+        assert!(!path_with_suffix(&old_path, ".bak").exists());
+        assert!(!favorite_sidecar(&old_path).exists());
+        assert!(favorite_sidecar(&new_path).is_file());
+
+        let loaded = SaveManager::load_world(&new_path).unwrap();
+        assert_eq!(loaded.header.name, "New World");
+        assert_eq!(loaded.footer.name, "New World");
+        assert_eq!(loaded.header.seed, "seed-1");
+        let summaries = manager.list_world_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "New World");
+        assert_eq!(summaries[0].seed, "seed-1");
+        assert!(summaries[0].evil_is_crimson);
+        assert!(summaries[0].favorite);
+        assert_eq!(summaries[0].path_hint, new_path.to_string_lossy());
+    }
+
+    #[test]
+    fn delete_player_cleans_save_backup_and_favorite() {
+        let temp = TempDir::new("delete-player");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = CharacterCreateState {
+            name: "Delete Me".into(),
+            ..CharacterCreateState::default()
+        };
+        let path = manager.create_character(&form).unwrap();
+        assert!(manager.toggle_favorite(&path).unwrap());
+        fs::write(path_with_suffix(&path, ".bak"), b"backup").unwrap();
+        fs::write(path_with_suffix(&path, ".tmp"), b"temp").unwrap();
+
+        manager.delete_player(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!path_with_suffix(&path, ".bak").exists());
+        assert!(!path_with_suffix(&path, ".tmp").exists());
+        assert!(!favorite_sidecar(&path).exists());
+        assert!(manager.list_character_summaries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_world_cleans_save_backup_and_favorite() {
+        let temp = TempDir::new("delete-world");
+        let manager = SaveManager::from_root(&temp.path);
+        let form = WorldCreateState {
+            name: "Delete World".into(),
+            size_idx: 0,
+            difficulty: Difficulty::Classic,
+            evil_mode: 0,
+            seed: "3".into(),
+        };
+        let path = manager
+            .create_world_sized(&form, 80, 60, |_, _| {})
+            .unwrap();
+        assert!(manager.toggle_favorite(&path).unwrap());
+        fs::write(path_with_suffix(&path, ".bak"), b"backup").unwrap();
+        fs::write(path_with_suffix(&path, ".tmp"), b"temp").unwrap();
+
+        manager.delete_world(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!path_with_suffix(&path, ".bak").exists());
+        assert!(!path_with_suffix(&path, ".tmp").exists());
+        assert!(!favorite_sidecar(&path).exists());
+        assert!(manager.list_world_summaries().unwrap().is_empty());
     }
 }
